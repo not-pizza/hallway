@@ -10,7 +10,10 @@
     "name": "Hallway",
     "description": "Advertise BB threads, inspect forked coworker Q&As, and exchange messages over Hallway.",
     "branding": {
-      "icon": "MessageSquare"
+      "icon": "./assets/icon.svg",
+      "experimental_icons": {
+        "hallway": "./assets/icon.svg"
+      }
     },
     "server": "./server.ts",
     "app": "./app.tsx",

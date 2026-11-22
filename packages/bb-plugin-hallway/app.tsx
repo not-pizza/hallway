@@ -1205,7 +1205,7 @@ function ThreadCardHallwayRow({ threadId }: ExperimentalThreadContextCardProps) 
 
   return (
     <ThreadContextCardRow
-      icon="Radio"
+      icon="hallway/hallway"
       label={`Hallway · ${shared.endpointId}`}
       trailing={`${shared.mode === "ask-only" ? "forked" : "main"} · ${shared.forkCount} Q&A`}
       onClick={() => navigate.toPluginPanel("hallway")}
@@ -1252,7 +1252,7 @@ function RowSharedBadge({
       className="inline-flex items-center gap-1 text-[11px] text-muted-foreground"
       title={`Shared on Hallway as ${shared.endpointId} (${shared.mode}, ${shared.forkCount} forks)`}
     >
-      <BbIcon name="Radio" className="h-3 w-3" />
+      <BbIcon name="hallway/hallway" className="h-3 w-3" />
       <span>{shared.slug}</span>
       {shared.forkCount > 0 && <span>· {shared.forkCount}</span>}
     </span>
@@ -1264,7 +1264,7 @@ export default definePluginApp((app) => {
   app.slots.navPanel({
     id: "hallway",
     title: "Hallway",
-    icon: "MessageSquare",
+    icon: "hallway/hallway",
     path: "hallway",
     component: HallwayDashboard,
     experimental_useBadge: useHallwayNavBadge,
@@ -1274,7 +1274,7 @@ export default definePluginApp((app) => {
   app.slots.experimental_threadAction({
     id: "hallway-share-header",
     title: "Hallway",
-    icon: "Radio",
+    icon: "hallway/hallway",
     group: "hallway",
     placement: "header",
     useData: () => {
@@ -1287,7 +1287,7 @@ export default definePluginApp((app) => {
       if (shared) {
         return {
           label: `Hallway · ${shared.slug}${shared.forkCount > 0 ? ` (${shared.forkCount})` : ""}`,
-          icon: "Radio",
+          icon: "hallway/hallway",
           run: () => {
             navigate.toPluginPanel("hallway");
           },
@@ -1295,7 +1295,7 @@ export default definePluginApp((app) => {
       }
       return {
         label: "Share on Hallway",
-        icon: "Radio",
+        icon: "hallway/hallway",
         run: async () => {
           try {
             const res = await data.rpc.call("share_thread", { threadId: thread.id });

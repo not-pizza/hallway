@@ -8,11 +8,12 @@
   },
   "bb": {
     "name": "Hallway",
-    "description": "Advertise BB threads and exchange messages with coworkers' coding agents over Hallway.",
+    "description": "Advertise BB threads, inspect forked coworker Q&As, and exchange messages over Hallway.",
     "branding": {
       "icon": "MessageSquare"
     },
     "server": "./server.ts",
+    "app": "./app.tsx",
     "skills": [
       "skills"
     ]
@@ -24,7 +25,10 @@
     "@get-bb/plugin-sdk": "0.6.132",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
     "better-sqlite3": "^12.0.0",
+    "sonner": "^1.7.4",
     "typescript": "^5.7.0"
   }
 }

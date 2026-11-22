@@ -3,6 +3,7 @@ import {
   PluginCliError,
   cliCommand,
   defineCli,
+  defineRpcContract,
   type BbPluginApi,
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -11,8 +12,192 @@ import {
   formatUntrustedInbound,
   type EndpointMode,
   type EndpointStatus,
+  type RelayEndpoint,
   type RelayMessage,
+  type RelayUserInfo,
 } from "./relay-client.js";
+
+export const HALLWAY_CHANGED = "hallway-changed";
+
+const modeSchema = z.enum(["ask-only", "collaborate"]);
+const statusSchema = z.enum(["working", "idle", "waiting-on-human", "offline"]);
+const presenceSchema = z.enum(["online", "machine-offline"]);
+
+const userInfoSchema = z.object({
+  handle: z.string(),
+  login: z.string(),
+  displayName: z.string(),
+  authMethod: z.enum(["tailscale", "bearer", "dev"]),
+});
+
+const relayEndpointSchema = z.object({
+  id: z.string(),
+  owner: z.string(),
+  slug: z.string(),
+  title: z.string(),
+  description: z.string(),
+  agentKind: z.string(),
+  machine: z.string(),
+  project: z.string(),
+  branch: z.string(),
+  status: statusSchema,
+  presence: presenceSchema,
+  statusNote: z.string(),
+  allowlist: z.array(z.string()),
+  mode: modeSchema,
+  lastSeenAt: z.number(),
+  ttlMs: z.number(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+
+const relayMessageSchema = z.object({
+  seq: z.number(),
+  id: z.string(),
+  conversationId: z.string(),
+  fromUser: z.string(),
+  fromEndpoint: z.string(),
+  toUser: z.string(),
+  toEndpoint: z.string(),
+  body: z.string(),
+  replyTo: z.string().nullable(),
+  state: z.enum(["pending-approval", "queued", "delivered", "acked", "rejected"]),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  ackedAt: z.number().nullable(),
+});
+
+const sharedThreadViewSchema = z.object({
+  threadId: z.string(),
+  endpointId: z.string(),
+  owner: z.string(),
+  slug: z.string(),
+  title: z.string(),
+  mode: modeSchema,
+  allowlist: z.array(z.string()),
+  statusNote: z.string(),
+  threadStatus: z.string(),
+  providerId: z.string().nullable(),
+  projectId: z.string().nullable(),
+  relayPresence: presenceSchema.nullable(),
+  relayStatus: statusSchema.nullable(),
+  forkCount: z.number(),
+  runningForkCount: z.number(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+export type SharedThreadView = z.infer<typeof sharedThreadViewSchema>;
+
+const forkRecordViewSchema = z.object({
+  messageId: z.string(),
+  parentThreadId: z.string(),
+  parentEndpointId: z.string(),
+  parentTitle: z.string(),
+  forkThreadId: z.string().nullable(),
+  fromUser: z.string(),
+  fromEndpoint: z.string(),
+  conversationId: z.string(),
+  deliveryMode: modeSchema,
+  status: z.enum(["running", "replied", "queued", "failed"]),
+  bodyPreview: z.string(),
+  replyPreview: z.string(),
+  errorText: z.string(),
+  createdAt: z.number(),
+  completedAt: z.number().nullable(),
+});
+export type ForkRecordView = z.infer<typeof forkRecordViewSchema>;
+
+const stateResponseSchema = z.object({
+  relayUrl: z.string(),
+  relayConnected: z.boolean(),
+  relayError: z.string().nullable(),
+  me: userInfoSchema.nullable(),
+  defaultAllowlist: z.string(),
+  defaultMode: modeSchema,
+  sharedThreads: z.array(sharedThreadViewSchema),
+  forks: z.array(forkRecordViewSchema),
+  directory: z.array(relayEndpointSchema),
+  approvals: z.array(relayMessageSchema),
+});
+export type HallwayStateResponse = z.infer<typeof stateResponseSchema>;
+
+const candidateThreadSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  status: z.string(),
+  projectId: z.string().nullable(),
+  providerId: z.string().nullable(),
+  updatedAt: z.number().nullable(),
+  alreadyShared: z.boolean(),
+});
+export type CandidateThread = z.infer<typeof candidateThreadSchema>;
+
+export const rpcContract = defineRpcContract({
+  state: {
+    input: z.null(),
+    output: stateResponseSchema,
+  },
+  candidate_threads: {
+    input: z.null(),
+    output: z.object({ threads: z.array(candidateThreadSchema) }),
+  },
+  share_thread: {
+    input: z.object({
+      threadId: z.string().min(1),
+      slug: z.string().optional(),
+      title: z.string().optional(),
+      allowlist: z.array(z.string()).optional(),
+      mode: modeSchema.optional(),
+      statusNote: z.string().max(500).optional(),
+    }),
+    output: z.object({
+      endpointId: z.string(),
+      threadId: z.string(),
+      relaySynced: z.boolean(),
+      relayError: z.string().nullable(),
+    }),
+  },
+  update_shared: {
+    input: z.object({
+      threadId: z.string().min(1),
+      mode: modeSchema.optional(),
+      allowlist: z.array(z.string()).optional(),
+      statusNote: z.string().max(500).optional(),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      relayError: z.string().nullable(),
+    }),
+  },
+  unshare_thread: {
+    input: z.object({ threadId: z.string().min(1) }),
+    output: z.object({ ok: z.boolean() }),
+  },
+  approve_message: {
+    input: z.object({
+      messageId: z.string().min(1),
+      addToAllowlist: z.boolean().optional().default(false),
+    }),
+    output: z.object({ ok: z.boolean() }),
+  },
+  reject_message: {
+    input: z.object({ messageId: z.string().min(1) }),
+    output: z.object({ ok: z.boolean() }),
+  },
+  send_message: {
+    input: z.object({
+      toEndpoint: z.string().min(3),
+      body: z.string().min(1).max(16384),
+      fromThreadId: z.string().optional(),
+    }),
+    output: z.object({
+      messageId: z.string(),
+      conversationId: z.string(),
+      requiresApproval: z.boolean(),
+      targetPresence: presenceSchema,
+    }),
+  },
+});
 
 interface SharedThreadRow {
   thread_id: string;
@@ -28,6 +213,23 @@ interface SharedThreadRow {
   updated_at: number;
 }
 
+interface HandledMessageRow {
+  message_id: string;
+  thread_id: string;
+  fork_thread_id: string | null;
+  replied: number;
+  created_at: number;
+  from_user: string;
+  from_endpoint: string;
+  conversation_id: string;
+  body_preview: string;
+  reply_preview: string;
+  delivery_mode: string;
+  status: string;
+  error_text: string;
+  completed_at: number | null;
+}
+
 function slugify(input: string, fallback: string): string {
   const cleaned = input
     .toLowerCase()
@@ -35,6 +237,17 @@ function slugify(input: string, fallback: string): string {
     .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "")
     .slice(0, 48);
   return cleaned || fallback;
+}
+
+function parseAllowlistCsv(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  );
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -82,6 +295,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   const db = bb.storage.database();
+  // Append-only migrations: never reorder or edit statements 0 and 1.
   bb.storage.migrate(db, [
     `CREATE TABLE IF NOT EXISTS shared_threads (
       thread_id TEXT PRIMARY KEY,
@@ -103,6 +317,15 @@ export default async function plugin(bb: BbPluginApi) {
       replied INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL
     )`,
+    `ALTER TABLE handled_messages ADD COLUMN from_user TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE handled_messages ADD COLUMN from_endpoint TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE handled_messages ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE handled_messages ADD COLUMN body_preview TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE handled_messages ADD COLUMN reply_preview TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE handled_messages ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'ask-only'`,
+    `ALTER TABLE handled_messages ADD COLUMN status TEXT NOT NULL DEFAULT 'replied'`,
+    `ALTER TABLE handled_messages ADD COLUMN error_text TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE handled_messages ADD COLUMN completed_at INTEGER`,
   ]);
 
   const relay = new RelayHttpClient(async () => {
@@ -112,6 +335,10 @@ export default async function plugin(bb: BbPluginApi) {
       token: s.token?.trim() || undefined,
     };
   });
+
+  function notifyUi(reason: string): void {
+    bb.realtime.publish(HALLWAY_CHANGED, { reason, ts: Date.now() });
+  }
 
   function listSharedRows(): SharedThreadRow[] {
     return db
@@ -131,8 +358,23 @@ export default async function plugin(bb: BbPluginApi) {
       .get(endpointId) as SharedThreadRow | undefined;
   }
 
-  function markMessageReplied(messageId: string): void {
-    db.prepare(`UPDATE handled_messages SET replied = 1 WHERE message_id = ?`).run(messageId);
+  function listHandledRows(limit = 100): HandledMessageRow[] {
+    return db
+      .prepare(`SELECT * FROM handled_messages ORDER BY created_at DESC LIMIT ?`)
+      .all(limit) as HandledMessageRow[];
+  }
+
+  function markMessageReplied(messageId: string, replyBody?: string): void {
+    const preview = replyBody ? replyBody.slice(0, 600) : "";
+    db.prepare(
+      `UPDATE handled_messages
+       SET replied = 1,
+           status = 'replied',
+           reply_preview = CASE WHEN ? != '' THEN ? ELSE reply_preview END,
+           completed_at = COALESCE(completed_at, ?)
+       WHERE message_id = ?`,
+    ).run(preview, preview, Date.now(), messageId);
+    notifyUi("message-replied");
   }
 
   function isMessageReplied(messageId: string): boolean {
@@ -148,11 +390,109 @@ export default async function plugin(bb: BbPluginApi) {
     ).run(seq, Date.now(), threadId);
   }
 
+  async function shareThreadInternal(params: {
+    threadId: string;
+    slug?: string;
+    title?: string;
+    allowlist?: string[];
+    mode?: EndpointMode;
+    statusNote?: string;
+    signal?: AbortSignal;
+  }): Promise<{
+    endpointId: string;
+    threadId: string;
+    relaySynced: boolean;
+    relayError: string | null;
+    endpoint?: RelayEndpoint;
+  }> {
+    const thread = await bb.sdk.threads.get({
+      threadId: params.threadId,
+      signal: params.signal,
+    });
+    const cfg = await settings.get();
+    const existing = getSharedByThread(thread.id);
+    const title = params.title?.trim() || existing?.title || thread.title || `Thread ${thread.id}`;
+    const slug =
+      params.slug?.trim() ||
+      existing?.slug ||
+      slugify(title, thread.id.replace(/^thr_/, "t-"));
+    const allowlist =
+      params.allowlist ??
+      (existing ? (JSON.parse(existing.allowlist_json) as string[]) : parseAllowlistCsv(cfg.defaultAllowlist));
+    const mode = (params.mode ?? existing?.mode ?? cfg.defaultMode) as EndpointMode;
+    const statusNote = params.statusNote ?? existing?.status_note ?? "";
+    const status: EndpointStatus = thread.status === "active" ? "working" : "idle";
+
+    let ep: RelayEndpoint | undefined;
+    let relayError: string | null = null;
+    let owner = existing?.owner ?? "me";
+    let endpointId = existing?.endpoint_id ?? `${owner}/${slug}`;
+
+    try {
+      ep = await relay.advertiseEndpoint(
+        {
+          slug,
+          title,
+          agentKind: `bb-${thread.providerId ?? "agent"}`,
+          machine: hostname(),
+          project: thread.projectId ?? "",
+          status,
+          statusNote,
+          allowlist,
+          mode,
+        },
+        params.signal,
+      );
+      owner = ep.owner;
+      endpointId = ep.id;
+    } catch (err) {
+      relayError = err instanceof Error ? err.message : String(err);
+    }
+
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO shared_threads (
+         thread_id, endpoint_id, owner, slug, title, mode, allowlist_json,
+         status_note, cursor, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+       ON CONFLICT(thread_id) DO UPDATE SET
+         endpoint_id = excluded.endpoint_id,
+         owner = excluded.owner,
+         slug = excluded.slug,
+         title = excluded.title,
+         mode = excluded.mode,
+         allowlist_json = excluded.allowlist_json,
+         status_note = excluded.status_note,
+         updated_at = excluded.updated_at`,
+    ).run(
+      thread.id,
+      endpointId,
+      owner,
+      slug,
+      title,
+      mode,
+      JSON.stringify(allowlist),
+      statusNote,
+      now,
+      now,
+    );
+
+    notifyUi("thread-shared");
+    return {
+      endpointId,
+      threadId: thread.id,
+      relaySynced: ep !== undefined,
+      relayError,
+      endpoint: ep,
+    };
+  }
+
   async function syncThreadStatus(threadId: string, status: EndpointStatus): Promise<void> {
     const shared = getSharedByThread(threadId);
     if (!shared) return;
     try {
       await relay.updateEndpoint(shared.endpoint_id, { status });
+      notifyUi("thread-status");
     } catch (err) {
       bb.log.warn(
         `Failed to update status for ${shared.endpoint_id}: ${err instanceof Error ? err.message : String(err)}`,
@@ -170,10 +510,25 @@ export default async function plugin(bb: BbPluginApi) {
       return;
     }
 
+    const initialStatus = shared.mode === "ask-only" ? "running" : "queued";
     db.prepare(
-      `INSERT OR IGNORE INTO handled_messages (message_id, thread_id, fork_thread_id, replied, created_at)
-       VALUES (?, ?, NULL, 0, ?)`,
-    ).run(msg.id, shared.thread_id, Date.now());
+      `INSERT OR IGNORE INTO handled_messages (
+         message_id, thread_id, fork_thread_id, replied, created_at,
+         from_user, from_endpoint, conversation_id, body_preview,
+         reply_preview, delivery_mode, status, error_text, completed_at
+       ) VALUES (?, ?, NULL, 0, ?, ?, ?, ?, ?, '', ?, ?, '', NULL)`,
+    ).run(
+      msg.id,
+      shared.thread_id,
+      msg.createdAt || Date.now(),
+      msg.fromUser,
+      msg.fromEndpoint,
+      msg.conversationId,
+      msg.body.slice(0, 600),
+      shared.mode,
+      initialStatus,
+    );
+    notifyUi("message-received");
 
     if (shared.mode === "ask-only") {
       // Isolated forked side-chat: reads the shared thread's context, answers the question,
@@ -199,6 +554,7 @@ export default async function plugin(bb: BbPluginApi) {
           forkId,
           msg.id,
         );
+        notifyUi("fork-started");
 
         await bb.sdk.threads.wait({
           threadId: forkId,
@@ -211,13 +567,23 @@ export default async function plugin(bb: BbPluginApi) {
           const answer = out.output?.trim();
           if (answer) {
             await relay.replyMessage(msg.id, answer, shared.endpoint_id);
-            markMessageReplied(msg.id);
+            markMessageReplied(msg.id, answer);
+          } else {
+            db.prepare(
+              `UPDATE handled_messages SET status = 'failed', error_text = 'Fork finished without output', completed_at = ? WHERE message_id = ?`,
+            ).run(Date.now(), msg.id);
+            notifyUi("fork-failed");
           }
         }
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
         bb.log.error(
-          `ask-only fork handling failed for ${msg.id} on ${shared.endpoint_id}: ${err instanceof Error ? err.message : String(err)}`,
+          `ask-only fork handling failed for ${msg.id} on ${shared.endpoint_id}: ${errMsg}`,
         );
+        db.prepare(
+          `UPDATE handled_messages SET status = 'failed', error_text = ?, completed_at = ? WHERE message_id = ?`,
+        ).run(errMsg.slice(0, 400), Date.now(), msg.id);
+        notifyUi("fork-failed");
       } finally {
         if (forkId) {
           await bb.sdk.threads.archive({ threadId: forkId }).catch(() => {});
@@ -232,6 +598,10 @@ export default async function plugin(bb: BbPluginApi) {
         mode: "queue-if-active",
         input: [{ type: "text", text: prompt, mentions: [] }],
       });
+      db.prepare(
+        `UPDATE handled_messages SET status = 'queued', completed_at = ? WHERE message_id = ?`,
+      ).run(Date.now(), msg.id);
+      notifyUi("message-queued-collaborate");
     }
 
     await relay.ackMessage(msg.id).catch(() => {});
@@ -272,6 +642,242 @@ export default async function plugin(bb: BbPluginApi) {
       draining = false;
     }
   }
+
+  // Register RPC handlers for the BB visual UI (app.tsx)
+  bb.rpc.register(rpcContract, {
+    async state(_input, ctx) {
+      const cfg = await settings.get();
+      const sharedRows = listSharedRows();
+      const handledRows = listHandledRows(100);
+
+      // Fetch live relay info (graceful offline fallback so local shared threads & forks always render)
+      let relayConnected = false;
+      let relayError: string | null = null;
+      let me: RelayUserInfo | null = null;
+      let directory: RelayEndpoint[] = [];
+      let approvals: RelayMessage[] = [];
+
+      try {
+        const [who, eps, pending] = await Promise.all([
+          relay.whoami(ctx.experimental_signal),
+          relay.listEndpoints({ includeOffline: true }, ctx.experimental_signal),
+          relay.listApprovals(ctx.experimental_signal),
+        ]);
+        me = who;
+        directory = eps;
+        approvals = pending;
+        relayConnected = true;
+      } catch (err) {
+        relayError = err instanceof Error ? err.message : String(err);
+      }
+
+      const dirById = new Map(directory.map((e) => [e.id, e]));
+
+      // Enrich shared threads with live BB thread status/title
+      const threadIds = sharedRows.map((r) => r.thread_id);
+      const bbThreadsById = new Map<
+        string,
+        { title: string; status: string; providerId: string | null; projectId: string | null }
+      >();
+      if (threadIds.length > 0) {
+        try {
+          const listed = await bb.sdk.threads.list({
+            threadIds,
+            includeHidden: true,
+            limit: threadIds.length,
+            signal: ctx.experimental_signal,
+          });
+          for (const t of listed) {
+            bbThreadsById.set(t.id, {
+              title: t.title ?? t.id,
+              status: t.status,
+              providerId: t.providerId ?? null,
+              projectId: t.projectId ?? null,
+            });
+          }
+        } catch {
+          // fall back to stored titles
+        }
+      }
+
+      const sharedByThread = new Map(sharedRows.map((r) => [r.thread_id, r]));
+
+      const forks: ForkRecordView[] = handledRows.map((h) => {
+        const parent = sharedByThread.get(h.thread_id);
+        const bbParent = bbThreadsById.get(h.thread_id);
+        const normalizedStatus: ForkRecordView["status"] =
+          h.status === "running" || h.status === "replied" || h.status === "queued" || h.status === "failed"
+            ? h.status
+            : h.replied === 1
+              ? "replied"
+              : "queued";
+        return {
+          messageId: h.message_id,
+          parentThreadId: h.thread_id,
+          parentEndpointId: parent?.endpoint_id ?? "(unshared)",
+          parentTitle: bbParent?.title || parent?.title || h.thread_id,
+          forkThreadId: h.fork_thread_id,
+          fromUser: h.from_user || "coworker",
+          fromEndpoint: h.from_endpoint || h.from_user || "unknown",
+          conversationId: h.conversation_id,
+          deliveryMode: h.delivery_mode === "collaborate" ? "collaborate" : "ask-only",
+          status: normalizedStatus,
+          bodyPreview: h.body_preview,
+          replyPreview: h.reply_preview,
+          errorText: h.error_text,
+          createdAt: h.created_at,
+          completedAt: h.completed_at,
+        };
+      });
+
+      const sharedThreads: SharedThreadView[] = sharedRows.map((r) => {
+        const bbThread = bbThreadsById.get(r.thread_id);
+        const remote = dirById.get(r.endpoint_id);
+        const threadForks = forks.filter((f) => f.parentThreadId === r.thread_id);
+        return {
+          threadId: r.thread_id,
+          endpointId: r.endpoint_id,
+          owner: r.owner,
+          slug: r.slug,
+          title: bbThread?.title || r.title,
+          mode: r.mode,
+          allowlist: JSON.parse(r.allowlist_json) as string[],
+          statusNote: r.status_note,
+          threadStatus: bbThread?.status ?? "unknown",
+          providerId: bbThread?.providerId ?? null,
+          projectId: bbThread?.projectId ?? null,
+          relayPresence: remote?.presence ?? null,
+          relayStatus: remote?.status ?? null,
+          forkCount: threadForks.length,
+          runningForkCount: threadForks.filter((f) => f.status === "running").length,
+          createdAt: r.created_at,
+          updatedAt: r.updated_at,
+        };
+      });
+
+      return {
+        relayUrl: cfg.relayUrl,
+        relayConnected,
+        relayError,
+        me,
+        defaultAllowlist: cfg.defaultAllowlist,
+        defaultMode: cfg.defaultMode as EndpointMode,
+        sharedThreads,
+        forks,
+        directory,
+        approvals,
+      };
+    },
+
+    async candidate_threads(_input, ctx) {
+      const sharedSet = new Set(listSharedRows().map((r) => r.thread_id));
+      const threads = await bb.sdk.threads.list({
+        archived: false,
+        includeHidden: false,
+        limit: 40,
+        signal: ctx.experimental_signal,
+      });
+      return {
+        threads: threads.map((t) => ({
+          id: t.id,
+          title: t.title || t.id,
+          status: t.status,
+          projectId: t.projectId ?? null,
+          providerId: t.providerId ?? null,
+          updatedAt: t.updatedAt ?? null,
+          alreadyShared: sharedSet.has(t.id),
+        })),
+      };
+    },
+
+    async share_thread(input, ctx) {
+      const res = await shareThreadInternal({
+        threadId: input.threadId,
+        slug: input.slug,
+        title: input.title,
+        allowlist: input.allowlist,
+        mode: input.mode,
+        statusNote: input.statusNote,
+        signal: ctx.experimental_signal,
+      });
+      return {
+        endpointId: res.endpointId,
+        threadId: res.threadId,
+        relaySynced: res.relaySynced,
+        relayError: res.relayError,
+      };
+    },
+
+    async update_shared(input, ctx) {
+      const existing = getSharedByThread(input.threadId);
+      if (!existing) {
+        throw new Error(`Thread ${input.threadId} is not shared on Hallway`);
+      }
+      const nextMode = (input.mode ?? existing.mode) as EndpointMode;
+      const nextAllowlist =
+        input.allowlist ?? (JSON.parse(existing.allowlist_json) as string[]);
+      const nextNote = input.statusNote ?? existing.status_note;
+
+      let relayError: string | null = null;
+      try {
+        await relay.updateEndpoint(
+          existing.endpoint_id,
+          { mode: nextMode, allowlist: nextAllowlist, statusNote: nextNote },
+          ctx.experimental_signal,
+        );
+      } catch (err) {
+        relayError = err instanceof Error ? err.message : String(err);
+      }
+
+      db.prepare(
+        `UPDATE shared_threads SET mode = ?, allowlist_json = ?, status_note = ?, updated_at = ? WHERE thread_id = ?`,
+      ).run(nextMode, JSON.stringify(nextAllowlist), nextNote, Date.now(), input.threadId);
+      notifyUi("thread-updated");
+      return { ok: true, relayError };
+    },
+
+    async unshare_thread({ threadId }, ctx) {
+      const existing = getSharedByThread(threadId);
+      if (existing) {
+        await relay.unadvertiseEndpoint(existing.endpoint_id, ctx.experimental_signal).catch(() => {});
+        db.prepare(`DELETE FROM shared_threads WHERE thread_id = ?`).run(threadId);
+        notifyUi("thread-unshared");
+      }
+      return { ok: true };
+    },
+
+    async approve_message({ messageId, addToAllowlist }, ctx) {
+      await relay.approveMessage(messageId, Boolean(addToAllowlist), ctx.experimental_signal);
+      notifyUi("message-approved");
+      void drainAllSharedInboxes();
+      return { ok: true };
+    },
+
+    async reject_message({ messageId }, ctx) {
+      await relay.rejectMessage(messageId, ctx.experimental_signal);
+      notifyUi("message-rejected");
+      return { ok: true };
+    },
+
+    async send_message({ toEndpoint, body, fromThreadId }, ctx) {
+      const shared = fromThreadId ? getSharedByThread(fromThreadId) : undefined;
+      const res = await relay.sendMessage(
+        {
+          toEndpoint,
+          fromEndpoint: shared?.endpoint_id,
+          body,
+        },
+        ctx.experimental_signal,
+      );
+      notifyUi("message-sent");
+      return {
+        messageId: res.message.id,
+        conversationId: res.conversation.id,
+        requiresApproval: res.requiresApproval,
+        targetPresence: res.targetPresence,
+      };
+    },
+  });
 
   // Register global agent tools so running threads always have Hallway capabilities without restart
   bb.agents.registerTool({
@@ -318,6 +924,7 @@ export default async function plugin(bb: BbPluginApi) {
         },
         signal,
       );
+      notifyUi("tool-send");
       return JSON.stringify(result, null, 2);
     },
   });
@@ -421,7 +1028,7 @@ export default async function plugin(bb: BbPluginApi) {
     async execute({ messageId, body }, { threadId, signal }) {
       const shared = threadId ? getSharedByThread(threadId) : undefined;
       const result = await relay.replyMessage(messageId, body, shared?.endpoint_id, signal);
-      markMessageReplied(messageId);
+      markMessageReplied(messageId, body);
       return JSON.stringify(result, null, 2);
     },
   });
@@ -450,6 +1057,7 @@ export default async function plugin(bb: BbPluginApi) {
         Date.now(),
         threadId,
       );
+      notifyUi("note-updated");
       return `Updated ${updated.id} note to: ${updated.statusNote}`;
     },
   });
@@ -469,12 +1077,14 @@ export default async function plugin(bb: BbPluginApi) {
     if (!shared) return;
     await relay.unadvertiseEndpoint(shared.endpoint_id).catch(() => {});
     db.prepare(`DELETE FROM shared_threads WHERE thread_id = ?`).run(thread.id);
+    notifyUi("thread-archived");
   });
   bb.events.on("thread.deleted", async ({ thread }) => {
     const shared = getSharedByThread(thread.id);
     if (!shared) return;
     await relay.unadvertiseEndpoint(shared.endpoint_id).catch(() => {});
     db.prepare(`DELETE FROM shared_threads WHERE thread_id = ?`).run(thread.id);
+    notifyUi("thread-deleted");
   });
 
   // Background service: SSE wakeup stream + periodic heartbeat + cursor drain
@@ -509,9 +1119,16 @@ export default async function plugin(bb: BbPluginApi) {
                   void drainAllSharedInboxes(signal);
                 }
               }
+              if (
+                evt.type === "message.pending-approval" ||
+                evt.type === "endpoint.updated"
+              ) {
+                notifyUi(evt.type);
+              }
             },
             () => {
               backoffMs = 1_000;
+              notifyUi("sse-connected");
               void drainAllSharedInboxes(signal);
             },
           );
@@ -585,66 +1202,30 @@ export default async function plugin(bb: BbPluginApi) {
               });
             }
 
-            const thread = await bb.sdk.threads.get({ threadId, signal: ctx.signal });
-            const cfg = await settings.get();
-            const title = input.options.title ?? (thread.title || `Thread ${thread.id}`);
-            const slug = input.options.slug ?? slugify(title, thread.id.replace(/^thr_/, "t-"));
-            const allowRaw = input.options.allow ?? cfg.defaultAllowlist;
-            const allowlist = allowRaw
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean);
-            const mode = (input.options.mode ?? cfg.defaultMode) as EndpointMode;
-            const status: EndpointStatus =
-              thread.status === "active" ? "working" : "idle";
+            const res = await shareThreadInternal({
+              threadId,
+              slug: input.options.slug,
+              title: input.options.title,
+              allowlist:
+                input.options.allow !== undefined
+                  ? parseAllowlistCsv(input.options.allow)
+                  : undefined,
+              mode: input.options.mode as EndpointMode | undefined,
+              statusNote: input.options.note,
+              signal: ctx.signal,
+            });
 
-            const ep = await relay.advertiseEndpoint(
-              {
-                slug,
-                title,
-                agentKind: `bb-${thread.providerId ?? "agent"}`,
-                machine: hostname(),
-                project: thread.projectId ?? "",
-                status,
-                statusNote: input.options.note ?? "",
-                allowlist,
-                mode,
-              },
-              ctx.signal,
-            );
-
-            const now = Date.now();
-            db.prepare(
-              `INSERT INTO shared_threads (
-                 thread_id, endpoint_id, owner, slug, title, mode, allowlist_json,
-                 status_note, cursor, created_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-               ON CONFLICT(thread_id) DO UPDATE SET
-                 endpoint_id = excluded.endpoint_id,
-                 slug = excluded.slug,
-                 title = excluded.title,
-                 mode = excluded.mode,
-                 allowlist_json = excluded.allowlist_json,
-                 status_note = excluded.status_note,
-                 updated_at = excluded.updated_at`,
-            ).run(
-              thread.id,
-              ep.id,
-              ep.owner,
-              ep.slug,
-              ep.title,
-              ep.mode,
-              JSON.stringify(ep.allowlist),
-              ep.statusNote,
-              now,
-              now,
-            );
+            if (!res.relaySynced) {
+              throw new PluginCliError(`Saved locally, but relay sync failed: ${res.relayError}`, {
+                code: "relay_unreachable",
+              });
+            }
 
             return {
               exitCode: 0,
               stdout: input.options.json
-                ? JSON.stringify(ep, null, 2)
-                : `Shared ${thread.id} as ${ep.id} (mode=${ep.mode}, allow=[${ep.allowlist.join(", ")}])`,
+                ? JSON.stringify(res.endpoint, null, 2)
+                : `Shared ${res.threadId} as ${res.endpointId} (mode=${res.endpoint?.mode}, allow=[${res.endpoint?.allowlist.join(", ")}])`,
             };
           },
         }),
@@ -665,6 +1246,7 @@ export default async function plugin(bb: BbPluginApi) {
             }
             await relay.unadvertiseEndpoint(shared.endpoint_id, ctx.signal).catch(() => {});
             db.prepare(`DELETE FROM shared_threads WHERE thread_id = ?`).run(threadId);
+            notifyUi("thread-unshared");
             return { exitCode: 0, stdout: `Unshared ${shared.endpoint_id} (${threadId})` };
           },
         }),
@@ -756,6 +1338,8 @@ export default async function plugin(bb: BbPluginApi) {
               Boolean(input.options["allow-user"]),
               ctx.signal,
             );
+            notifyUi("message-approved");
+            void drainAllSharedInboxes();
             return { exitCode: 0, stdout: `Approved ${msg.id} (state=${msg.state})` };
           },
         }),
@@ -765,6 +1349,7 @@ export default async function plugin(bb: BbPluginApi) {
           positionals: [{ name: "messageId", description: "Message ID (msg_*)", required: true }],
           async run(input, ctx) {
             const msg = await relay.rejectMessage(input.positionals.messageId, ctx.signal);
+            notifyUi("message-rejected");
             return { exitCode: 0, stdout: `Rejected ${msg.id}` };
           },
         }),

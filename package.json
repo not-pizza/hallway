@@ -1,0 +1,18 @@
+{
+  "name": "hallway-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "build": "pnpm --filter @hallway/protocol --filter @hallway/relay --filter @hallway/cli build",
+    "test": "pnpm --filter @hallway/protocol --filter @hallway/relay --filter @hallway/cli test",
+    "typecheck": "pnpm --filter @hallway/protocol --filter @hallway/relay --filter @hallway/cli typecheck"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.8.2"
+  }
+}

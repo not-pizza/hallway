@@ -1,0 +1,4 @@
+packages:
+  - "packages/protocol"
+  - "packages/relay"
+  - "packages/cli"

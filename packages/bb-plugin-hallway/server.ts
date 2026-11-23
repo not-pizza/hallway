@@ -803,16 +803,10 @@ export default async function plugin(bb: BbPluginApi) {
       ]);
       const projNames = new Map(projects.map((p) => [p.id, p.name]));
 
-      // Sort: active/running first, then pinned, then most recently updated
-      const sorted = [...threads].sort((a, b) => {
-        const aActive = a.status === "active" ? 1 : 0;
-        const bActive = b.status === "active" ? 1 : 0;
-        if (aActive !== bActive) return bActive - aActive;
-        const aPinned = a.pinnedAt ? 1 : 0;
-        const bPinned = b.pinnedAt ? 1 : 0;
-        if (aPinned !== bPinned) return bPinned - aPinned;
-        return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
-      });
+      // Sort by most recently updated first
+      const sorted = [...threads].sort(
+        (a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0),
+      );
 
       return {
         threads: sorted.map((t) => ({

@@ -872,8 +872,8 @@ function OverviewBoard({
                   </span>
                 </div>
                 <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                  {t.pinned && <span>pinned ·</span>}
-                  {t.projectName && <span className="truncate">{t.projectName}</span>}
+                  {t.updatedAt && <span>{formatRelative(t.updatedAt)}</span>}
+                  {t.projectName && <span className="truncate">· {t.projectName}</span>}
                   <span>· {t.status}</span>
                 </div>
               </button>

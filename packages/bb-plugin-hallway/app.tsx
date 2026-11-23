@@ -6,6 +6,7 @@ import {
   experimental_THREAD_INFO_ROW_GROUPS,
   experimental_THREAD_INFO_SECTION_GROUPS,
   experimental_ThreadContextCardRow as ThreadContextCardRow,
+  experimental_copyToClipboard as copyToClipboard,
   useBbNavigate,
   useRealtime,
   useRealtimeConnectionState,
@@ -26,6 +27,37 @@ import type {
 
 const HALLWAY_CHANGED = "hallway-changed";
 
+type ParsedRoute =
+  | { kind: "overview" }
+  | { kind: "approvals" }
+  | { kind: "thread"; threadId: string; forkMessageId: string | null }
+  | { kind: "peer"; endpointId: string };
+
+function parseSubPath(raw: string): ParsedRoute {
+  const parts = raw
+    .split("/")
+    .filter(Boolean)
+    .map((p) => {
+      try {
+        return decodeURIComponent(p);
+      } catch {
+        return p;
+      }
+    });
+
+  if (parts[0] === "approvals") return { kind: "approvals" };
+  if (parts[0] === "thread" && parts[1]) {
+    if (parts[2] === "fork" && parts[3]) {
+      return { kind: "thread", threadId: parts[1], forkMessageId: parts[3] };
+    }
+    return { kind: "thread", threadId: parts[1], forkMessageId: null };
+  }
+  if (parts[0] === "peer" && parts[1] && parts[2]) {
+    return { kind: "peer", endpointId: `${parts[1]}/${parts[2]}` };
+  }
+  return { kind: "overview" };
+}
+
 function formatRelative(ms: number): string {
   const diff = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   if (diff < 60) return `${diff}s ago`;
@@ -38,6 +70,7 @@ function useHallwayState() {
   const rpc = useRpc<typeof rpcContract>();
   const conn = useRealtimeConnectionState();
   const [state, setState] = useState<HallwayStateResponse | null>(null);
+  const [candidates, setCandidates] = useState<CandidateThread[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -46,8 +79,12 @@ function useHallwayState() {
       if (silent) setRefreshing(true);
       else setLoading(true);
       try {
-        const res = await rpc.call("state", null);
-        setState(res);
+        const [st, cand] = await Promise.all([
+          rpc.call("state", null),
+          rpc.call("candidate_threads", null).catch(() => ({ threads: [] as CandidateThread[] })),
+        ]);
+        setState(st);
+        setCandidates(cand.threads);
       } catch (err) {
         if (!silent) {
           toast.error(err instanceof Error ? err.message : "Failed to load Hallway state");
@@ -68,7 +105,6 @@ function useHallwayState() {
     void load(true);
   });
 
-  // Periodic light refresh for relay presence TTLs & coworkers
   useEffect(() => {
     const id = setInterval(() => {
       void load(true);
@@ -76,7 +112,6 @@ function useHallwayState() {
     return () => clearInterval(id);
   }, [load]);
 
-  // Reconcile after realtime reconnect
   const [seenConnected, setSeenConnected] = useState(false);
   useEffect(() => {
     if (conn === "connected") {
@@ -85,625 +120,82 @@ function useHallwayState() {
     }
   }, [conn, seenConnected, load]);
 
-  return { state, loading, refreshing, refresh: () => void load(true) };
+  return { state, candidates, loading, refreshing, refresh: () => void load(true) };
 }
 
-function StatusPill({
-  label,
-  tone = "neutral",
+function StatusDot({
+  tone,
   pulse = false,
 }: {
-  label: string;
-  tone?: "neutral" | "success" | "info" | "warning" | "danger";
+  tone: "online" | "working" | "waiting" | "offline" | "danger";
   pulse?: boolean;
 }) {
+  const cls =
+    tone === "working"
+      ? "bg-primary"
+      : tone === "online"
+        ? "bg-foreground/80"
+        : tone === "waiting"
+          ? "bg-accent-foreground"
+          : tone === "danger"
+            ? "bg-destructive"
+            : "bg-muted-foreground/45";
+  return (
+    <span
+      className={`inline-block h-2 w-2 shrink-0 rounded-full ${cls} ${pulse ? "animate-pulse" : ""}`}
+    />
+  );
+}
+
+function Pill({
+  children,
+  tone = "neutral",
+}: {
+  children: React.ReactNode;
+  tone?: "neutral" | "primary" | "warning" | "danger";
+}) {
   const styles: Record<typeof tone, string> = {
-    neutral: "bg-muted text-muted-foreground border-border",
-    success: "bg-secondary text-foreground border-border",
-    info: "bg-primary/15 text-primary border-primary/30",
-    warning: "bg-accent text-accent-foreground border-border",
-    danger: "bg-destructive/15 text-destructive border-destructive/30",
+    neutral: "border-border bg-muted/60 text-muted-foreground",
+    primary: "border-primary/30 bg-primary/15 text-primary",
+    warning: "border-border bg-accent text-accent-foreground",
+    danger: "border-destructive/30 bg-destructive/15 text-destructive",
   };
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium leading-tight ${styles[tone]}`}
+      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium leading-tight ${styles[tone]}`}
     >
-      <span
-        className={`h-1.5 w-1.5 rounded-full bg-current ${pulse ? "animate-pulse" : ""}`}
-      />
-      {label}
+      {children}
     </span>
   );
 }
 
 function forkTone(status: ForkRecordView["status"]) {
-  if (status === "running") return { label: "Running fork", tone: "info" as const, pulse: true };
-  if (status === "replied") return { label: "Replied", tone: "success" as const, pulse: false };
-  if (status === "failed") return { label: "Failed", tone: "danger" as const, pulse: false };
-  return { label: "Queued in main", tone: "warning" as const, pulse: false };
+  if (status === "running") return { label: "Running", dot: "working" as const, pill: "primary" as const, pulse: true };
+  if (status === "replied") return { label: "Replied", dot: "online" as const, pill: "neutral" as const, pulse: false };
+  if (status === "failed") return { label: "Failed", dot: "danger" as const, pill: "danger" as const, pulse: false };
+  return { label: "Queued", dot: "waiting" as const, pill: "warning" as const, pulse: false };
 }
 
-function ShareThreadModal({
-  defaultAllowlist,
-  defaultMode,
-  onClose,
-  onShared,
-}: {
-  defaultAllowlist: string;
-  defaultMode: "ask-only" | "collaborate";
-  onClose: () => void;
-  onShared: () => void;
-}) {
-  const rpc = useRpc<typeof rpcContract>();
-  const [candidates, setCandidates] = useState<CandidateThread[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [selectedId, setSelectedId] = useState<string>("");
-  const [slug, setSlug] = useState("");
-  const [allowRaw, setAllowRaw] = useState(defaultAllowlist);
-  const [mode, setMode] = useState<"ask-only" | "collaborate">(defaultMode);
-  const [note, setNote] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-
-  useEffect(() => {
-    void (async () => {
-      setLoading(true);
-      try {
-        const res = await rpc.call("candidate_threads", null);
-        setCandidates(res.threads);
-        const firstUnshared = res.threads.find((t) => !t.alreadyShared) ?? res.threads[0];
-        if (firstUnshared) setSelectedId(firstUnshared.id);
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Failed to load threads");
-      } finally {
-        setLoading(false);
-      }
-    })();
-  }, [rpc]);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedId) return;
-    setSubmitting(true);
-    try {
-      const allowlist = allowRaw
-        .split(",")
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean);
-      const res = await rpc.call("share_thread", {
-        threadId: selectedId,
-        slug: slug.trim() || undefined,
-        allowlist,
-        mode,
-        statusNote: note.trim(),
-      });
-      if (res.relaySynced) {
-        toast.success(`Shared as ${res.endpointId}`);
-      } else {
-        toast.warning(`Saved locally as ${res.endpointId} (relay offline: ${res.relayError})`);
-      }
-      onShared();
-      onClose();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to share thread");
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/75 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-lg rounded-xl border border-border bg-card p-5 text-card-foreground shadow-lg">
-        <div className="mb-4 flex items-center justify-between">
-          <div>
-            <h2 className="text-sm font-semibold">Share a BB thread on Hallway</h2>
-            <p className="text-xs text-muted-foreground">
-              Coworkers&apos; agents can ask questions without touching your main thread in ask-only mode.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
-            aria-label="Close"
-          >
-            <BbIcon name="X" className="h-4 w-4" />
-          </button>
-        </div>
-
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5">
-          <div>
-            <label className="mb-1 block text-xs font-medium text-muted-foreground">Thread</label>
-            {loading ? (
-              <div className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-                Loading threads...
-              </div>
-            ) : (
-              <select
-                value={selectedId}
-                onChange={(e) => setSelectedId(e.target.value)}
-                className="w-full rounded-md border border-border bg-background px-3 py-2 text-xs text-foreground"
-              >
-                {candidates.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.title} ({t.status}){t.alreadyShared ? " — already shared" : ""}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
-                Delivery mode
-              </label>
-              <select
-                value={mode}
-                onChange={(e) => setMode(e.target.value as "ask-only" | "collaborate")}
-                className="w-full rounded-md border border-border bg-background px-3 py-2 text-xs text-foreground"
-              >
-                <option value="ask-only">ask-only (isolated fork)</option>
-                <option value="collaborate">collaborate (main thread)</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
-                Endpoint slug (optional)
-              </label>
-              <input
-                type="text"
-                value={slug}
-                onChange={(e) => setSlug(e.target.value)}
-                placeholder="auto from title"
-                className="w-full rounded-md border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-xs font-medium text-muted-foreground">
-              Allowlist (comma-separated handles, <code>*</code> for everyone, blank = require approval)
-            </label>
-            <input
-              type="text"
-              value={allowRaw}
-              onChange={(e) => setAllowRaw(e.target.value)}
-              placeholder="carl, james"
-              className="w-full rounded-md border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground"
-            />
-          </div>
-
-          <div>
-            <label className="mb-1 block text-xs font-medium text-muted-foreground">
-              Public status note (optional)
-            </label>
-            <input
-              type="text"
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              placeholder="e.g. Refactoring OAuth refresh token rotation"
-              className="w-full rounded-md border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground"
-            />
-          </div>
-
-          <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={!selectedId || submitting}
-              className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
-            >
-              {submitting ? "Sharing..." : "Share thread"}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
-  );
+function threadStatusDot(shared: SharedThreadView) {
+  if (shared.relayPresence === "machine-offline") return { tone: "offline" as const, pulse: false, label: "offline" };
+  const s = shared.relayStatus ?? shared.threadStatus;
+  if (s === "working" || s === "active") return { tone: "working" as const, pulse: true, label: "working" };
+  if (s === "waiting-on-human") return { tone: "waiting" as const, pulse: false, label: "waiting" };
+  return { tone: "online" as const, pulse: false, label: "idle" };
 }
 
-function SharedThreadCard({
-  shared,
-  forks,
-  selectedForkId,
-  onSelectFork,
-  onRefresh,
-}: {
-  shared: SharedThreadView;
-  forks: ForkRecordView[];
-  selectedForkId: string | null;
-  onSelectFork: (fork: ForkRecordView) => void;
-  onRefresh: () => void;
-}) {
+/* -------------------------------------------------------------------------- */
+/*  Dedicated Hallway Section Sidebar (native BB section sidebar!)            */
+/* -------------------------------------------------------------------------- */
+
+function HallwaySidebar({ subPath }: PluginNavPanelProps) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
-  const [editing, setEditing] = useState(false);
-  const [allowRaw, setAllowRaw] = useState(shared.allowlist.join(", "));
-  const [note, setNote] = useState(shared.statusNote);
-  const [mode, setMode] = useState<"ask-only" | "collaborate">(shared.mode);
-  const [busy, setBusy] = useState(false);
-
-  const saveEdit = async () => {
-    setBusy(true);
-    try {
-      const allowlist = allowRaw
-        .split(",")
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean);
-      const res = await rpc.call("update_shared", {
-        threadId: shared.threadId,
-        mode,
-        allowlist,
-        statusNote: note.trim(),
-      });
-      if (res.relayError) toast.warning(`Updated locally (relay: ${res.relayError})`);
-      else toast.success(`Updated ${shared.endpointId}`);
-      setEditing(false);
-      onRefresh();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to update");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleUnshare = async () => {
-    setBusy(true);
-    try {
-      await rpc.call("unshare_thread", { threadId: shared.threadId });
-      toast.success(`Unshared ${shared.endpointId}`);
-      onRefresh();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to unshare");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const presenceLabel =
-    shared.relayPresence === "machine-offline"
-      ? "machine-offline"
-      : shared.relayStatus ?? shared.threadStatus;
-
-  const presenceTone =
-    shared.relayPresence === "machine-offline"
-      ? "neutral"
-      : presenceLabel === "working" || presenceLabel === "active"
-        ? "info"
-        : "success";
-
-  return (
-    <div className="rounded-xl border border-border bg-card text-card-foreground">
-      {/* Parent shared thread header */}
-      <div className="flex flex-wrap items-start justify-between gap-3 p-4">
-        <div className="min-w-0 flex-1 space-y-1.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => navigate.toThread(shared.threadId)}
-              className="truncate text-left text-sm font-semibold text-foreground hover:underline"
-              title="Open main BB thread"
-            >
-              {shared.title}
-            </button>
-            <StatusPill
-              label={presenceLabel}
-              tone={presenceTone}
-              pulse={presenceLabel === "working" || presenceLabel === "active"}
-            />
-            <StatusPill
-              label={shared.mode === "ask-only" ? "ask-only · forked" : "collaborate · main"}
-              tone={shared.mode === "ask-only" ? "neutral" : "warning"}
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-            <span className="inline-flex items-center gap-1 font-mono text-foreground/90">
-              <BbIcon name="Radio" className="h-3.5 w-3.5 text-muted-foreground" />
-              {shared.endpointId}
-            </span>
-            <span>
-              Allow:{" "}
-              <span className="text-foreground">
-                {shared.allowlist.length > 0 ? shared.allowlist.join(", ") : "approval required"}
-              </span>
-            </span>
-            <span>
-              {forks.length} {forks.length === 1 ? "fork / Q&A" : "forks / Q&As"}
-            </span>
-          </div>
-
-          {shared.statusNote && !editing && (
-            <p className="text-xs text-muted-foreground italic">&ldquo;{shared.statusNote}&rdquo;</p>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => navigate.toThread(shared.threadId)}
-            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted"
-          >
-            <BbIcon name="ExternalLink" className="h-3.5 w-3.5" />
-            Open
-          </button>
-          <button
-            type="button"
-            onClick={() => setEditing((v) => !v)}
-            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted"
-          >
-            <BbIcon name="Settings" className="h-3.5 w-3.5" />
-            {editing ? "Close" : "Edit"}
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void handleUnshare()}
-            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-destructive hover:bg-destructive/10 disabled:opacity-50"
-          >
-            Unshare
-          </button>
-        </div>
-      </div>
-
-      {/* Inline edit drawer */}
-      {editing && (
-        <div className="border-t border-border bg-muted/30 px-4 py-3">
-          <div className="grid gap-3 sm:grid-cols-3">
-            <div>
-              <label className="mb-1 block text-[11px] font-medium text-muted-foreground">Mode</label>
-              <select
-                value={mode}
-                onChange={(e) => setMode(e.target.value as "ask-only" | "collaborate")}
-                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground"
-              >
-                <option value="ask-only">ask-only (isolated fork)</option>
-                <option value="collaborate">collaborate (main thread)</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] font-medium text-muted-foreground">
-                Allowlist (csv or *)
-              </label>
-              <input
-                type="text"
-                value={allowRaw}
-                onChange={(e) => setAllowRaw(e.target.value)}
-                placeholder="carl, james"
-                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] font-medium text-muted-foreground">
-                Status note
-              </label>
-              <input
-                type="text"
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                placeholder="What this thread is working on"
-                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground"
-              />
-            </div>
-          </div>
-          <div className="mt-3 flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setEditing(false)}
-              className="rounded-md border border-border bg-background px-2.5 py-1 text-xs text-foreground hover:bg-muted"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void saveEdit()}
-              className="rounded-md bg-primary px-3 py-1 text-xs font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
-            >
-              {busy ? "Saving..." : "Save changes"}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Visual fork tree underneath this shared thread */}
-      <div className="border-t border-border bg-muted/20 px-4 py-3">
-        <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-          <BbIcon name="GitFork" className="h-3.5 w-3.5" />
-          Spawned Q&amp;A Forks ({forks.length})
-        </div>
-
-        {forks.length === 0 ? (
-          <p className="pl-5 text-xs text-muted-foreground">
-            No coworker questions received yet. Incoming <code>ask-only</code> questions will spawn isolated side-chat forks here.
-          </p>
-        ) : (
-          <div className="relative ml-2 space-y-2 border-l-2 border-border pl-4">
-            {forks.map((fork) => {
-              const badge = forkTone(fork.status);
-              const isSelected = selectedForkId === fork.messageId;
-              return (
-                <button
-                  key={fork.messageId}
-                  type="button"
-                  onClick={() => onSelectFork(fork)}
-                  className={`relative block w-full rounded-lg border p-3 text-left transition-colors ${
-                    isSelected
-                      ? "border-primary bg-primary/10"
-                      : "border-border bg-card hover:bg-muted/50"
-                  }`}
-                >
-                  {/* Branch connector tick */}
-                  <span
-                    aria-hidden
-                    className="absolute -left-[18px] top-5 h-0.5 w-4 bg-border"
-                  />
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <BbIcon
-                        name={fork.forkThreadId ? "GitFork" : "MessageSquare"}
-                        className="h-3.5 w-3.5 text-muted-foreground"
-                      />
-                      <span className="font-mono text-xs font-medium text-foreground">
-                        {fork.fromEndpoint}
-                      </span>
-                      <StatusPill label={badge.label} tone={badge.tone} pulse={badge.pulse} />
-                    </div>
-                    <span className="text-[11px] text-muted-foreground">
-                      {formatRelative(fork.createdAt)}
-                    </span>
-                  </div>
-
-                  {fork.bodyPreview && (
-                    <p className="mt-1.5 line-clamp-2 text-xs text-foreground/90">
-                      <span className="font-medium text-muted-foreground">Q: </span>
-                      {fork.bodyPreview}
-                    </p>
-                  )}
-                  {fork.replyPreview && (
-                    <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">
-                      <span className="font-medium text-foreground/80">A: </span>
-                      {fork.replyPreview}
-                    </p>
-                  )}
-                  {fork.errorText && (
-                    <p className="mt-1 text-xs text-destructive">{fork.errorText}</p>
-                  )}
-
-                  <div className="mt-2 flex items-center gap-3 text-[11px] text-muted-foreground">
-                    {fork.forkThreadId ? (
-                      <span className="font-mono">fork: {fork.forkThreadId}</span>
-                    ) : (
-                      <span>delivered to main thread</span>
-                    )}
-                    {fork.conversationId && <span className="font-mono">{fork.conversationId}</span>}
-                    <span className="ml-auto font-medium text-primary">
-                      {isSelected ? "Inspecting →" : "Inspect fork →"}
-                    </span>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function ForkInspector({
-  fork,
-  onClose,
-}: {
-  fork: ForkRecordView;
-  onClose: () => void;
-}) {
-  const navigate = useBbNavigate();
-  const badge = forkTone(fork.status);
-
-  return (
-    <div className="flex h-full min-h-[420px] flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground">
-      <div className="flex items-start justify-between gap-3 border-b border-border px-4 py-3">
-        <div className="min-w-0 space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <BbIcon name="GitFork" className="h-4 w-4 text-primary" />
-            <h3 className="truncate text-sm font-semibold">
-              Fork Q&amp;A · {fork.fromEndpoint}
-            </h3>
-            <StatusPill label={badge.label} tone={badge.tone} pulse={badge.pulse} />
-          </div>
-          <p className="truncate text-xs text-muted-foreground">
-            Parent: <span className="text-foreground">{fork.parentTitle}</span> ({fork.parentEndpointId})
-          </p>
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          {fork.forkThreadId && (
-            <button
-              type="button"
-              onClick={() => navigate.toThread(fork.forkThreadId!)}
-              className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted"
-            >
-              <BbIcon name="ExternalLink" className="h-3.5 w-3.5" />
-              Open fork
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => navigate.toThread(fork.parentThreadId)}
-            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted"
-          >
-            Parent
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
-            aria-label="Close inspector"
-          >
-            <BbIcon name="X" className="h-4 w-4" />
-          </button>
-        </div>
-      </div>
-
-      {/* Native BB ThreadChat transcript for the forked thread! */}
-      {fork.forkThreadId ? (
-        <div className="min-h-0 flex-1 overflow-hidden">
-          <ThreadChat
-            threadId={fork.forkThreadId}
-            variant="timeline"
-            layout="contained"
-            className="h-full"
-          />
-        </div>
-      ) : (
-        <div className="space-y-3 overflow-y-auto p-4 text-xs">
-          <div className="rounded-lg border border-border bg-muted/30 p-3">
-            <div className="mb-1 font-medium text-muted-foreground">
-              Delivered directly to main thread ({fork.deliveryMode})
-            </div>
-            <p className="whitespace-pre-wrap text-foreground">{fork.bodyPreview}</p>
-          </div>
-          {fork.replyPreview && (
-            <div className="rounded-lg border border-border bg-muted/30 p-3">
-              <div className="mb-1 font-medium text-muted-foreground">Reply sent</div>
-              <p className="whitespace-pre-wrap text-foreground">{fork.replyPreview}</p>
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function HallwayDashboard({ subPath }: PluginNavPanelProps) {
-  const rpc = useRpc<typeof rpcContract>();
-  const { state, loading, refreshing, refresh } = useHallwayState();
-  const [tab, setTab] = useState<"shared" | "approvals" | "directory">("shared");
-  const [selectedFork, setSelectedFork] = useState<ForkRecordView | null>(null);
-  const [showShareModal, setShowShareModal] = useState(false);
-  const [search, setSearch] = useState("");
-  const [pingTarget, setPingTarget] = useState<string | null>(null);
-  const [pingBody, setPingBody] = useState("");
-  const [sendingPing, setSendingPing] = useState(false);
-
-  // Sync subPath if navigated from a thread card/header (e.g. "approvals" or "directory")
-  useEffect(() => {
-    if (subPath === "approvals") setTab("approvals");
-    else if (subPath === "directory") setTab("directory");
-  }, [subPath]);
-
-  // Keep selectedFork fresh when state updates
-  useEffect(() => {
-    if (!selectedFork || !state) return;
-    const updated = state.forks.find((f) => f.messageId === selectedFork.messageId);
-    if (updated) setSelectedFork(updated);
-  }, [state, selectedFork]);
+  const { state, candidates, refresh } = useHallwayState();
+  const route = useMemo(() => parseSubPath(subPath), [subPath]);
+  const [query, setQuery] = useState("");
+  const [showUnshared, setShowUnshared] = useState(true);
+  const [sharingId, setSharingId] = useState<string | null>(null);
 
   const forksByParent = useMemo(() => {
     const map = new Map<string, ForkRecordView[]>();
@@ -715,68 +207,1239 @@ function HallwayDashboard({ subPath }: PluginNavPanelProps) {
     return map;
   }, [state]);
 
-  const orphanForks = useMemo(() => {
-    if (!state) return [];
-    const activeIds = new Set(state.sharedThreads.map((s) => s.threadId));
-    return state.forks.filter((f) => !activeIds.has(f.parentThreadId));
-  }, [state]);
+  const q = query.trim().toLowerCase();
 
-  const filteredDirectory = useMemo(() => {
-    const eps = state?.directory ?? [];
-    const q = search.trim().toLowerCase();
-    if (!q) return eps;
-    return eps.filter(
-      (e) =>
-        e.id.toLowerCase().includes(q) ||
-        e.title.toLowerCase().includes(q) ||
-        e.statusNote.toLowerCase().includes(q) ||
-        e.owner.toLowerCase().includes(q),
+  const sharedThreads = useMemo(() => {
+    const all = state?.sharedThreads ?? [];
+    if (!q) return all;
+    return all.filter(
+      (s) =>
+        s.title.toLowerCase().includes(q) ||
+        s.endpointId.toLowerCase().includes(q) ||
+        (s.projectName ?? "").toLowerCase().includes(q) ||
+        (forksByParent.get(s.threadId) ?? []).some(
+          (f) =>
+            f.fromEndpoint.toLowerCase().includes(q) ||
+            f.bodyPreview.toLowerCase().includes(q),
+        ),
     );
-  }, [state, search]);
+  }, [state, forksByParent, q]);
 
-  const handleApprove = async (messageId: string, addToAllowlist: boolean) => {
+  const coworkerEndpoints = useMemo(() => {
+    const me = state?.me?.handle;
+    const all = (state?.directory ?? []).filter((d) => !me || d.owner !== me);
+    if (!q) return all;
+    return all.filter(
+      (d) =>
+        d.id.toLowerCase().includes(q) ||
+        d.title.toLowerCase().includes(q) ||
+        d.statusNote.toLowerCase().includes(q),
+    );
+  }, [state, q]);
+
+  const unsharedCandidates = useMemo(() => {
+    const list = candidates.filter((c) => !c.alreadyShared);
+    if (!q) return list.slice(0, 12);
+    return list
+      .filter(
+        (c) =>
+          c.title.toLowerCase().includes(q) ||
+          (c.projectName ?? "").toLowerCase().includes(q),
+      )
+      .slice(0, 15);
+  }, [candidates, q]);
+
+  const quickShare = async (t: CandidateThread) => {
+    setSharingId(t.id);
     try {
-      await rpc.call("approve_message", { messageId, addToAllowlist });
-      toast.success(addToAllowlist ? "Approved & added to allowlist" : "Approved message");
+      const res = await rpc.call("share_thread", { threadId: t.id });
+      if (res.relaySynced) toast.success(`Shared as ${res.endpointId}`);
+      else toast.warning(`Saved locally as ${res.endpointId} (relay offline)`);
       refresh();
+      navigate.toPluginPanel("hallway", { subPath: `thread/${t.id}` });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Approval failed");
+      toast.error(err instanceof Error ? err.message : "Failed to share");
+    } finally {
+      setSharingId(null);
     }
   };
 
-  const handleReject = async (messageId: string) => {
+  const approvalsCount = state?.approvals.length ?? 0;
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden text-foreground">
+      {/* Search + connection header */}
+      <div className="space-y-2 border-b border-border p-2.5">
+        <div className="flex items-center justify-between px-1 text-[11px]">
+          <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
+            <StatusDot
+              tone={state?.relayConnected ? "online" : "danger"}
+              pulse={Boolean(state?.forks.some((f) => f.status === "running"))}
+            />
+            {state?.relayConnected ? `Connected · ${state.me?.handle}` : "Relay offline"}
+          </span>
+          <button
+            type="button"
+            onClick={refresh}
+            className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+            title="Refresh Hallway"
+          >
+            <BbIcon name="RefreshCw" className="h-3 w-3" />
+          </button>
+        </div>
+        <input
+          type="text"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Filter threads, forks, peers..."
+          className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground"
+        />
+      </div>
+
+      {/* Scrollable tree */}
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-2">
+        {/* Top destinations */}
+        <div className="space-y-0.5">
+          <button
+            type="button"
+            onClick={() => navigate.toPluginPanel("hallway")}
+            className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              route.kind === "overview"
+                ? "bg-accent text-accent-foreground"
+                : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <BbIcon name="hallway/hallway" className="h-3.5 w-3.5" />
+              Overview Board
+            </span>
+            <span className="text-[11px] opacity-70">{state?.sharedThreads.length ?? 0}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate.toPluginPanel("hallway", { subPath: "approvals" })}
+            className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              route.kind === "approvals"
+                ? "bg-accent text-accent-foreground"
+                : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <BbIcon name="ShieldCheck" className="h-3.5 w-3.5" />
+              Approvals
+            </span>
+            {approvalsCount > 0 && <Pill tone="warning">{approvalsCount}</Pill>}
+          </button>
+        </div>
+
+        {/* Shared threads + nested fork tree */}
+        <div>
+          <div className="mb-1 flex items-center justify-between px-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+            <span>Shared Threads</span>
+            <span>{sharedThreads.length}</span>
+          </div>
+
+          {sharedThreads.length === 0 ? (
+            <p className="px-2 py-1 text-[11px] text-muted-foreground">
+              None shared yet. Pick a thread below.
+            </p>
+          ) : (
+            <div className="space-y-1">
+              {sharedThreads.map((shared) => {
+                const dot = threadStatusDot(shared);
+                const forks = forksByParent.get(shared.threadId) ?? [];
+                const isThreadActive =
+                  route.kind === "thread" &&
+                  route.threadId === shared.threadId &&
+                  !route.forkMessageId;
+
+                return (
+                  <div key={shared.threadId} className="space-y-0.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        navigate.toPluginPanel("hallway", {
+                          subPath: `thread/${shared.threadId}`,
+                        })
+                      }
+                      className={`group flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left transition-colors ${
+                        isThreadActive
+                          ? "bg-accent text-accent-foreground"
+                          : "hover:bg-muted/60 text-foreground"
+                      }`}
+                    >
+                      <span className="mt-1.5">
+                        <StatusDot tone={dot.tone} pulse={dot.pulse} />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs font-medium">{shared.title}</div>
+                        <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+                          <span className="truncate font-mono">{shared.slug}</span>
+                          {shared.projectName && (
+                            <span className="truncate opacity-75">· {shared.projectName}</span>
+                          )}
+                        </div>
+                      </div>
+                      {forks.length > 0 && (
+                        <span className="mt-0.5 shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                          {forks.length}
+                        </span>
+                      )}
+                    </button>
+
+                    {/* Nested forks right underneath their parent thread */}
+                    {forks.length > 0 && (
+                      <div className="ml-3.5 space-y-0.5 border-l border-border pl-2">
+                        {forks.slice(0, 8).map((fork) => {
+                          const ft = forkTone(fork.status);
+                          const isForkActive =
+                            route.kind === "thread" &&
+                            route.forkMessageId === fork.messageId;
+                          return (
+                            <button
+                              key={fork.messageId}
+                              type="button"
+                              onClick={() =>
+                                navigate.toPluginPanel("hallway", {
+                                  subPath: `thread/${shared.threadId}/fork/${fork.messageId}`,
+                                })
+                              }
+                              className={`flex w-full items-start gap-1.5 rounded-md px-2 py-1 text-left transition-colors ${
+                                isForkActive
+                                  ? "bg-primary/15 text-foreground"
+                                  : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                              }`}
+                            >
+                              <BbIcon
+                                name={fork.forkThreadId ? "GitFork" : "MessageSquare"}
+                                className="mt-0.5 h-3 w-3 shrink-0"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center justify-between gap-1 text-[11px]">
+                                  <span className="truncate font-mono font-medium text-foreground">
+                                    {fork.fromUser}
+                                  </span>
+                                  <StatusDot tone={ft.dot} pulse={ft.pulse} />
+                                </div>
+                                <div className="truncate text-[10px] opacity-80">
+                                  {fork.bodyPreview || fork.conversationId}
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Coworkers online */}
+        <div>
+          <div className="mb-1 flex items-center justify-between px-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+            <span>Coworkers</span>
+            <span>{coworkerEndpoints.length}</span>
+          </div>
+          {coworkerEndpoints.length === 0 ? (
+            <p className="px-2 py-1 text-[11px] text-muted-foreground">
+              No coworkers advertising right now.
+            </p>
+          ) : (
+            <div className="space-y-0.5">
+              {coworkerEndpoints.map((ep) => {
+                const isOffline = ep.presence === "machine-offline";
+                const isPeerActive = route.kind === "peer" && route.endpointId === ep.id;
+                return (
+                  <button
+                    key={ep.id}
+                    type="button"
+                    onClick={() =>
+                      navigate.toPluginPanel("hallway", { subPath: `peer/${ep.id}` })
+                    }
+                    className={`flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left transition-colors ${
+                      isPeerActive
+                        ? "bg-accent text-accent-foreground"
+                        : "hover:bg-muted/60 text-foreground"
+                    }`}
+                  >
+                    <span className="mt-1.5">
+                      <StatusDot
+                        tone={isOffline ? "offline" : ep.status === "working" ? "working" : "online"}
+                        pulse={!isOffline && ep.status === "working"}
+                      />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-mono text-[11px] font-medium">{ep.id}</div>
+                      <div className="truncate text-[10px] text-muted-foreground">{ep.title}</div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Quick-share unshared BB threads */}
+        <div>
+          <button
+            type="button"
+            onClick={() => setShowUnshared((v) => !v)}
+            className="mb-1 flex w-full items-center justify-between px-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground"
+          >
+            <span>Quick Share a Thread</span>
+            <BbIcon
+              name={showUnshared ? "ChevronDown" : "ChevronRight"}
+              className="h-3 w-3"
+            />
+          </button>
+          {showUnshared && (
+            <div className="space-y-0.5">
+              {unsharedCandidates.map((t) => (
+                <div
+                  key={t.id}
+                  className="group flex items-center justify-between gap-1.5 rounded-md px-2 py-1.5 hover:bg-muted/50"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-xs text-foreground/85">{t.title}</div>
+                    {t.projectName && (
+                      <div className="truncate text-[10px] text-muted-foreground">
+                        {t.projectName}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={sharingId === t.id}
+                    onClick={() => void quickShare(t)}
+                    className="shrink-0 rounded border border-border bg-background px-1.5 py-0.5 text-[10px] font-medium text-foreground opacity-80 hover:bg-primary hover:text-primary-foreground group-hover:opacity-100 disabled:opacity-50"
+                  >
+                    {sharingId === t.id ? "..." : "Share"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Route 1: Visual Overview Board (Shared Thread Cards + Fork Trees + Grid)  */
+/* -------------------------------------------------------------------------- */
+
+function OverviewBoard({
+  state,
+  candidates,
+  onRefresh,
+}: {
+  state: HallwayStateResponse;
+  candidates: CandidateThread[];
+  onRefresh: () => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
+  const [threadSearch, setThreadSearch] = useState("");
+  const [togglingId, setTogglingId] = useState<string | null>(null);
+
+  const forksByParent = useMemo(() => {
+    const map = new Map<string, ForkRecordView[]>();
+    for (const f of state.forks) {
+      const list = map.get(f.parentThreadId) ?? [];
+      list.push(f);
+      map.set(f.parentThreadId, list);
+    }
+    return map;
+  }, [state.forks]);
+
+  const unsharedThreads = useMemo(() => {
+    const q = threadSearch.trim().toLowerCase();
+    return candidates
+      .filter((c) => !c.alreadyShared)
+      .filter(
+        (c) =>
+          !q ||
+          c.title.toLowerCase().includes(q) ||
+          (c.projectName ?? "").toLowerCase().includes(q),
+      );
+  }, [candidates, threadSearch]);
+
+  const handleToggleShare = async (threadId: string, currentlyShared: boolean) => {
+    setTogglingId(threadId);
     try {
-      await rpc.call("reject_message", { messageId });
-      toast.success("Rejected message");
-      refresh();
+      if (currentlyShared) {
+        await rpc.call("unshare_thread", { threadId });
+        toast.success("Unshared thread");
+      } else {
+        const res = await rpc.call("share_thread", { threadId });
+        toast.success(
+          res.relaySynced
+            ? `Shared as ${res.endpointId}`
+            : `Saved locally as ${res.endpointId} (relay offline)`,
+        );
+      }
+      onRefresh();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Rejection failed");
+      toast.error(err instanceof Error ? err.message : "Failed to update share state");
+    } finally {
+      setTogglingId(null);
     }
   };
 
-  const handleSendPing = async (e: React.FormEvent) => {
+  const coworkerEndpoints = state.directory.filter(
+    (d) => !state.me || d.owner !== state.me.handle,
+  );
+
+  return (
+    <div className="mx-auto w-full max-w-6xl space-y-6 p-4 md:p-6">
+      {/* Shared Threads & Visual Fork Tree Board */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">
+              Shared Threads &amp; Spawned Forks ({state.sharedThreads.length})
+            </h2>
+            <p className="text-xs text-muted-foreground">
+              Click any shared thread or fork node to inspect main thread &amp; fork transcripts side-by-side.
+            </p>
+          </div>
+          {state.approvals.length > 0 && (
+            <button
+              type="button"
+              onClick={() => navigate.toPluginPanel("hallway", { subPath: "approvals" })}
+              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-accent px-3 py-1.5 text-xs font-medium text-accent-foreground hover:opacity-90"
+            >
+              <BbIcon name="ShieldCheck" className="h-3.5 w-3.5" />
+              {state.approvals.length} waiting for approval →
+            </button>
+          )}
+        </div>
+
+        {state.sharedThreads.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-border bg-card p-7 text-center">
+            <BbIcon
+              name="hallway/hallway"
+              className="mx-auto mb-2 h-8 w-8 text-muted-foreground"
+            />
+            <div className="text-sm font-semibold">No threads are currently shared</div>
+            <p className="mx-auto mt-1 max-w-md text-xs text-muted-foreground">
+              Flip on any of your BB threads below to advertise it on Hallway. Incoming questions run in isolated hidden forks by default.
+            </p>
+          </div>
+        ) : (
+          <div className="grid gap-4 xl:grid-cols-2">
+            {state.sharedThreads.map((shared) => {
+              const dot = threadStatusDot(shared);
+              const forks = forksByParent.get(shared.threadId) ?? [];
+              return (
+                <div
+                  key={shared.threadId}
+                  className="flex flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xs transition-colors hover:border-primary/40"
+                >
+                  {/* Card header — click to open split workspace */}
+                  <div className="flex items-start justify-between gap-3 p-4">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        navigate.toPluginPanel("hallway", {
+                          subPath: `thread/${shared.threadId}`,
+                        })
+                      }
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StatusDot tone={dot.tone} pulse={dot.pulse} />
+                        <span className="truncate text-sm font-semibold text-foreground hover:underline">
+                          {shared.title}
+                        </span>
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        <Pill tone="primary">
+                          <span className="font-mono">{shared.endpointId}</span>
+                        </Pill>
+                        <Pill tone={shared.mode === "ask-only" ? "neutral" : "warning"}>
+                          {shared.mode === "ask-only" ? "forked ask-only" : "collaborate"}
+                        </Pill>
+                        {shared.projectName && <Pill>{shared.projectName}</Pill>}
+                      </div>
+                      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                        <span>
+                          Allow:{" "}
+                          <strong className="font-medium text-foreground">
+                            {shared.allowlist.length > 0
+                              ? shared.allowlist.join(", ")
+                              : "approval only"}
+                          </strong>
+                        </span>
+                        {shared.statusNote && (
+                          <span className="truncate italic">&ldquo;{shared.statusNote}&rdquo;</span>
+                        )}
+                      </div>
+                    </button>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          navigate.toPluginPanel("hallway", {
+                            subPath: `thread/${shared.threadId}`,
+                          })
+                        }
+                        className="rounded-md bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90"
+                      >
+                        Inspect
+                      </button>
+                      <button
+                        type="button"
+                        disabled={togglingId === shared.threadId}
+                        onClick={() => void handleToggleShare(shared.threadId, true)}
+                        className="rounded-md border border-border bg-background px-2 py-1 text-[11px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                        title="Unshare thread"
+                      >
+                        Unshare
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Fork branch visualization strip */}
+                  <div className="flex-1 border-t border-border bg-muted/20 px-4 py-3">
+                    <div className="mb-2 flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                      <span className="inline-flex items-center gap-1.5">
+                        <BbIcon name="GitFork" className="h-3.5 w-3.5" />
+                        Forks ({forks.length})
+                      </span>
+                      {shared.runningForkCount > 0 && (
+                        <Pill tone="primary">{shared.runningForkCount} answering now</Pill>
+                      )}
+                    </div>
+
+                    {forks.length === 0 ? (
+                      <div className="rounded-lg border border-dashed border-border/80 bg-background/50 px-3 py-2 text-[11px] text-muted-foreground">
+                        Waiting for questions — forks will branch here automatically.
+                      </div>
+                    ) : (
+                      <div className="relative ml-2 space-y-2 border-l-2 border-border pl-4">
+                        {forks.slice(0, 4).map((fork) => {
+                          const ft = forkTone(fork.status);
+                          return (
+                            <button
+                              key={fork.messageId}
+                              type="button"
+                              onClick={() =>
+                                navigate.toPluginPanel("hallway", {
+                                  subPath: `thread/${shared.threadId}/fork/${fork.messageId}`,
+                                })
+                              }
+                              className="relative block w-full rounded-lg border border-border bg-background p-2.5 text-left transition-colors hover:border-primary/50 hover:bg-muted/30"
+                            >
+                              <span
+                                aria-hidden
+                                className="absolute -left-[18px] top-4 h-0.5 w-4 bg-border"
+                              />
+                              <div className="flex items-center justify-between gap-2 text-[11px]">
+                                <span className="inline-flex items-center gap-1.5 font-mono font-medium text-foreground">
+                                  <StatusDot tone={ft.dot} pulse={ft.pulse} />
+                                  {fork.fromEndpoint}
+                                </span>
+                                <span className="text-muted-foreground">
+                                  {formatRelative(fork.createdAt)}
+                                </span>
+                              </div>
+                              {fork.bodyPreview && (
+                                <p className="mt-1 line-clamp-1 text-xs text-foreground/90">
+                                  Q: {fork.bodyPreview}
+                                </p>
+                              )}
+                              {fork.replyPreview && (
+                                <p className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">
+                                  A: {fork.replyPreview}
+                                </p>
+                              )}
+                            </button>
+                          );
+                        })}
+                        {forks.length > 4 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              navigate.toPluginPanel("hallway", {
+                                subPath: `thread/${shared.threadId}`,
+                              })
+                            }
+                            className="text-[11px] font-medium text-primary hover:underline"
+                          >
+                            View all {forks.length} forks →
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Coworkers currently advertised */}
+      {coworkerEndpoints.length > 0 && (
+        <section className="space-y-3">
+          <h2 className="text-sm font-semibold text-foreground">
+            Coworkers on Hallway ({coworkerEndpoints.length})
+          </h2>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {coworkerEndpoints.map((ep) => {
+              const isOffline = ep.presence === "machine-offline";
+              return (
+                <button
+                  key={ep.id}
+                  type="button"
+                  onClick={() =>
+                    navigate.toPluginPanel("hallway", { subPath: `peer/${ep.id}` })
+                  }
+                  className="rounded-xl border border-border bg-card p-3.5 text-left transition-colors hover:border-primary/50"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-foreground">
+                      <StatusDot
+                        tone={isOffline ? "offline" : ep.status === "working" ? "working" : "online"}
+                        pulse={!isOffline && ep.status === "working"}
+                      />
+                      {ep.id}
+                    </span>
+                    <Pill>{isOffline ? "offline" : ep.status}</Pill>
+                  </div>
+                  <div className="mt-1.5 truncate text-xs font-medium text-foreground">
+                    {ep.title}
+                  </div>
+                  {ep.statusNote && (
+                    <p className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">
+                      {ep.statusNote}
+                    </p>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Visual Thread Picker Grid (browse all recent BB threads & toggle share in 1 click) */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">
+              Your Recent BB Threads ({unsharedThreads.length} unshared)
+            </h2>
+            <p className="text-xs text-muted-foreground">
+              One click shares a thread in isolated <code>ask-only</code> mode.
+            </p>
+          </div>
+          <input
+            type="text"
+            value={threadSearch}
+            onChange={(e) => setThreadSearch(e.target.value)}
+            placeholder="Search your BB threads..."
+            className="w-60 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground"
+          />
+        </div>
+
+        <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+          {unsharedThreads.slice(0, 18).map((t) => (
+            <div
+              key={t.id}
+              className="flex items-center justify-between gap-2 rounded-lg border border-border bg-card p-3"
+            >
+              <button
+                type="button"
+                onClick={() => navigate.toThread(t.id)}
+                className="min-w-0 flex-1 text-left"
+              >
+                <div className="truncate text-xs font-medium text-foreground hover:underline">
+                  {t.title}
+                </div>
+                <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                  {t.projectName && <span className="truncate">{t.projectName}</span>}
+                  <span>· {t.status}</span>
+                </div>
+              </button>
+              <button
+                type="button"
+                disabled={togglingId === t.id}
+                onClick={() => void handleToggleShare(t.id, false)}
+                className="shrink-0 rounded-md border border-border bg-background px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-primary hover:text-primary-foreground disabled:opacity-50"
+              >
+                {togglingId === t.id ? "..." : "Share"}
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Route 2: Shared Thread Split Workspace (Main ThreadChat <-> Fork Chat!)   */
+/* -------------------------------------------------------------------------- */
+
+function SharedThreadWorkspace({
+  shared,
+  forks,
+  selectedForkId,
+  onRefresh,
+}: {
+  shared: SharedThreadView;
+  forks: ForkRecordView[];
+  selectedForkId: string | null;
+  onRefresh: () => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
+  const [newHandle, setNewHandle] = useState("");
+  const [noteDraft, setNoteDraft] = useState(shared.statusNote);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setNoteDraft(shared.statusNote);
+  }, [shared.threadId, shared.statusNote]);
+
+  const activeFork = useMemo(
+    () =>
+      selectedForkId
+        ? forks.find((f) => f.messageId === selectedForkId) ?? null
+        : forks[0] ?? null,
+    [forks, selectedForkId],
+  );
+
+  const updateShared = async (patch: {
+    mode?: "ask-only" | "collaborate";
+    allowlist?: string[];
+    statusNote?: string;
+  }) => {
+    setSaving(true);
+    try {
+      const res = await rpc.call("update_shared", {
+        threadId: shared.threadId,
+        ...patch,
+      });
+      if (res.relayError) toast.warning(`Updated locally (relay: ${res.relayError})`);
+      else toast.success("Updated Hallway settings");
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const addHandle = (raw: string) => {
+    const h = raw.trim().toLowerCase();
+    if (!h || shared.allowlist.includes(h)) return;
+    setNewHandle("");
+    void updateShared({ allowlist: [...shared.allowlist, h] });
+  };
+
+  const removeHandle = (h: string) => {
+    void updateShared({ allowlist: shared.allowlist.filter((x) => x !== h) });
+  };
+
+  const handleUnshare = async () => {
+    setSaving(true);
+    try {
+      await rpc.call("unshare_thread", { threadId: shared.threadId });
+      toast.success(`Unshared ${shared.endpointId}`);
+      onRefresh();
+      navigate.toPluginPanel("hallway");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to unshare");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const dot = threadStatusDot(shared);
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden">
+      {/* Compact control bar */}
+      <div className="space-y-2.5 border-b border-border bg-card px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <StatusDot tone={dot.tone} pulse={dot.pulse} />
+            <h2 className="truncate text-sm font-semibold text-foreground">{shared.title}</h2>
+            <button
+              type="button"
+              onClick={async () => {
+                const ok = await copyToClipboard({ text: shared.endpointId });
+                if (ok) toast.success(`Copied ${shared.endpointId}`);
+              }}
+              className="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 font-mono text-[11px] font-medium text-primary hover:bg-primary/20"
+              title="Click to copy endpoint ID"
+            >
+              {shared.endpointId}
+              <BbIcon name="Copy" className="h-3 w-3" />
+            </button>
+            {shared.projectName && <Pill>{shared.projectName}</Pill>}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {/* Segmented mode switch */}
+            <div className="inline-flex rounded-md border border-border bg-background p-0.5 text-[11px]">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void updateShared({ mode: "ask-only" })}
+                className={`rounded px-2 py-1 font-medium transition-colors ${
+                  shared.mode === "ask-only"
+                    ? "bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                Ask-only (Forked)
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void updateShared({ mode: "collaborate" })}
+                className={`rounded px-2 py-1 font-medium transition-colors ${
+                  shared.mode === "collaborate"
+                    ? "bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                Collaborate (Main)
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => navigate.toThread(shared.threadId)}
+              className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted"
+            >
+              <BbIcon name="ExternalLink" className="h-3.5 w-3.5" />
+              Full thread
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleUnshare()}
+              className="rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-destructive hover:bg-destructive/10"
+            >
+              Unshare
+            </button>
+          </div>
+        </div>
+
+        {/* Allowlist chips + status note */}
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-[11px] font-medium text-muted-foreground">Allowlist:</span>
+          {shared.allowlist.length === 0 ? (
+            <span className="text-[11px] text-muted-foreground italic">
+              Manual approval for all senders
+            </span>
+          ) : (
+            shared.allowlist.map((handle) => (
+              <span
+                key={handle}
+                className="inline-flex items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 font-mono text-[11px] text-foreground"
+              >
+                {handle}
+                <button
+                  type="button"
+                  onClick={() => removeHandle(handle)}
+                  className="text-muted-foreground hover:text-destructive"
+                  aria-label={`Remove ${handle}`}
+                >
+                  ×
+                </button>
+              </span>
+            ))
+          )}
+
+          {/* Quick-add buttons for common pilot teammates if not already added */}
+          {(["carl", "james"] as const)
+            .filter((h) => !shared.allowlist.includes(h) && !shared.allowlist.includes("*"))
+            .map((h) => (
+              <button
+                key={h}
+                type="button"
+                onClick={() => addHandle(h)}
+                className="rounded-full border border-dashed border-border px-2 py-0.5 font-mono text-[11px] text-muted-foreground hover:border-primary hover:text-foreground"
+              >
+                + {h}
+              </button>
+            ))}
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              addHandle(newHandle);
+            }}
+            className="inline-flex items-center"
+          >
+            <input
+              type="text"
+              value={newHandle}
+              onChange={(e) => setNewHandle(e.target.value)}
+              placeholder="+ handle or *"
+              className="w-28 rounded-md border border-border bg-background px-2 py-0.5 text-[11px] text-foreground placeholder:text-muted-foreground"
+            />
+          </form>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void updateShared({ statusNote: noteDraft.trim() });
+            }}
+            className="ml-auto flex min-w-[200px] flex-1 items-center gap-1.5 sm:max-w-xs"
+          >
+            <input
+              type="text"
+              value={noteDraft}
+              onChange={(e) => setNoteDraft(e.target.value)}
+              placeholder="Public status note..."
+              className="w-full rounded-md border border-border bg-background px-2 py-0.5 text-[11px] text-foreground placeholder:text-muted-foreground"
+            />
+            {noteDraft.trim() !== shared.statusNote && (
+              <button
+                type="submit"
+                disabled={saving}
+                className="rounded bg-primary px-2 py-0.5 text-[11px] font-medium text-primary-foreground"
+              >
+                Save
+              </button>
+            )}
+          </form>
+        </div>
+      </div>
+
+      {/* Side-by-side Split View: Main Thread (left) + Fork Q&A Transcript (right) */}
+      <div className="grid min-h-0 flex-1 divide-y divide-border lg:grid-cols-[minmax(0,1.15fr)_minmax(340px,0.85fr)] lg:divide-x lg:divide-y-0">
+        {/* Left pane: Live Main Thread */}
+        <div className="flex min-h-0 flex-col overflow-hidden">
+          <div className="flex items-center justify-between border-b border-border bg-muted/20 px-3 py-1.5 text-[11px] font-medium text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <BbIcon name="hallway/hallway" className="h-3.5 w-3.5" />
+              Main Shared Thread
+            </span>
+            <span className="font-mono opacity-70">{shared.threadId}</span>
+          </div>
+          <div className="min-h-0 flex-1 overflow-hidden">
+            <ThreadChat
+              threadId={shared.threadId}
+              variant="compact"
+              layout="contained"
+              className="h-full"
+            />
+          </div>
+        </div>
+
+        {/* Right pane: Fork selector + Live Fork Transcript */}
+        <div className="flex min-h-0 flex-col overflow-hidden bg-muted/10">
+          <div className="border-b border-border bg-muted/20 px-3 py-1.5">
+            <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <BbIcon name="GitFork" className="h-3.5 w-3.5" />
+                Spawned Q&amp;A Forks ({forks.length})
+              </span>
+              {activeFork?.forkThreadId && (
+                <button
+                  type="button"
+                  onClick={() => navigate.toThread(activeFork.forkThreadId!)}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+                >
+                  Open fork
+                  <BbIcon name="ExternalLink" className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+
+            {forks.length > 0 && (
+              <div className="mt-1.5 flex gap-1.5 overflow-x-auto pb-0.5">
+                {forks.map((f) => {
+                  const ft = forkTone(f.status);
+                  const isSel = activeFork?.messageId === f.messageId;
+                  return (
+                    <button
+                      key={f.messageId}
+                      type="button"
+                      onClick={() =>
+                        navigate.toPluginPanel("hallway", {
+                          subPath: `thread/${shared.threadId}/fork/${f.messageId}`,
+                        })
+                      }
+                      className={`inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] transition-colors ${
+                        isSel
+                          ? "border-primary bg-primary/15 font-medium text-foreground"
+                          : "border-border bg-background text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <StatusDot tone={ft.dot} pulse={ft.pulse} />
+                      <span className="font-mono">{f.fromUser}</span>
+                      <span className="opacity-70">{formatRelative(f.createdAt)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {!activeFork ? (
+            <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-xs text-muted-foreground">
+              <BbIcon name="GitFork" className="mb-2 h-7 w-7 opacity-40" />
+              <div className="font-medium text-foreground">No forks yet for this thread</div>
+              <p className="mt-1 max-w-xs">
+                When Carl or James&apos;s agent asks <code className="font-mono">{shared.endpointId}</code> a question, its isolated fork transcript will appear right here beside your main thread.
+              </p>
+            </div>
+          ) : activeFork.forkThreadId ? (
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/70 px-3 py-2 text-[11px]">
+                <span className="font-mono font-medium text-foreground">
+                  From {activeFork.fromEndpoint}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Pill tone={forkTone(activeFork.status).pill}>
+                    {forkTone(activeFork.status).label}
+                  </Pill>
+                  {activeFork.conversationId && (
+                    <span className="font-mono text-muted-foreground">
+                      {activeFork.conversationId}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="min-h-0 flex-1 overflow-hidden">
+                <ThreadChat
+                  threadId={activeFork.forkThreadId}
+                  variant="timeline"
+                  layout="contained"
+                  className="h-full"
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3 overflow-y-auto p-4 text-xs">
+              <div className="rounded-lg border border-border bg-card p-3">
+                <div className="mb-1 text-[11px] font-medium text-muted-foreground">
+                  From {activeFork.fromEndpoint} · delivered directly to main thread (collaborate mode)
+                </div>
+                <p className="whitespace-pre-wrap text-foreground">{activeFork.bodyPreview}</p>
+              </div>
+              {activeFork.replyPreview && (
+                <div className="rounded-lg border border-border bg-card p-3">
+                  <div className="mb-1 text-[11px] font-medium text-muted-foreground">Reply</div>
+                  <p className="whitespace-pre-wrap text-foreground">{activeFork.replyPreview}</p>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Route 3 & 4: Coworker Endpoint Detail & Approvals                         */
+/* -------------------------------------------------------------------------- */
+
+function PeerView({
+  endpointId,
+  state,
+  onRefresh,
+}: {
+  endpointId: string;
+  state: HallwayStateResponse;
+  onRefresh: () => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const ep = state.directory.find((d) => d.id === endpointId);
+  const [body, setBody] = useState("");
+  const [sending, setSending] = useState(false);
+
+  if (!ep) {
+    return (
+      <div className="p-6 text-xs text-muted-foreground">
+        Endpoint <code className="font-mono">{endpointId}</code> is no longer advertised.
+      </div>
+    );
+  }
+
+  const isOffline = ep.presence === "machine-offline";
+
+  const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pingTarget || !pingBody.trim()) return;
-    setSendingPing(true);
+    if (!body.trim()) return;
+    setSending(true);
     try {
       const res = await rpc.call("send_message", {
-        toEndpoint: pingTarget,
-        body: pingBody.trim(),
+        toEndpoint: ep.id,
+        body: body.trim(),
       });
       toast.success(
         res.requiresApproval
-          ? `Sent to ${pingTarget} (waiting for owner approval)`
-          : `Sent to ${pingTarget} (${res.conversationId})`,
+          ? `Sent to ${ep.id} (waiting for ${ep.owner}'s approval)`
+          : `Sent to ${ep.id} (${res.conversationId})`,
       );
-      setPingBody("");
-      setPingTarget(null);
-      refresh();
+      setBody("");
+      onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to send");
     } finally {
-      setSendingPing(false);
+      setSending(false);
     }
   };
+
+  return (
+    <div className="mx-auto w-full max-w-2xl space-y-4 p-5">
+      <div className="rounded-xl border border-border bg-card p-5 text-card-foreground">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <StatusDot
+              tone={isOffline ? "offline" : ep.status === "working" ? "working" : "online"}
+              pulse={!isOffline && ep.status === "working"}
+            />
+            <span className="font-mono text-sm font-semibold">{ep.id}</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Pill>{isOffline ? "machine-offline" : ep.status}</Pill>
+            <Pill>{ep.mode}</Pill>
+          </div>
+        </div>
+        <h2 className="mt-2 text-base font-semibold">{ep.title}</h2>
+        {ep.statusNote && <p className="mt-1 text-xs text-muted-foreground">{ep.statusNote}</p>}
+        <div className="mt-3 text-[11px] text-muted-foreground">
+          {ep.agentKind}
+          {ep.machine ? ` · ${ep.machine}` : ""} · last seen {formatRelative(ep.lastSeenAt)}
+        </div>
+
+        <form onSubmit={(e) => void handleSend(e)} className="mt-4 space-y-2 border-t border-border pt-4">
+          <label className="block text-xs font-medium text-muted-foreground">
+            Send a message to {ep.id}
+          </label>
+          <textarea
+            rows={3}
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+            placeholder={`Ask ${ep.owner}'s agent a question...`}
+            className="w-full rounded-md border border-border bg-background p-2.5 text-xs text-foreground placeholder:text-muted-foreground"
+          />
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={sending || !body.trim()}
+              className="rounded-md bg-primary px-3.5 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+            >
+              {sending ? "Sending..." : "Send message"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function ApprovalsView({
+  state,
+  onRefresh,
+}: {
+  state: HallwayStateResponse;
+  onRefresh: () => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+
+  const approve = async (messageId: string, addToAllowlist: boolean) => {
+    try {
+      await rpc.call("approve_message", { messageId, addToAllowlist });
+      toast.success(addToAllowlist ? "Approved & allowlisted" : "Approved");
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to approve");
+    }
+  };
+
+  const reject = async (messageId: string) => {
+    try {
+      await rpc.call("reject_message", { messageId });
+      toast.success("Rejected");
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to reject");
+    }
+  };
+
+  return (
+    <div className="mx-auto w-full max-w-3xl space-y-3 p-5">
+      <div>
+        <h2 className="text-sm font-semibold">Pending Approvals ({state.approvals.length})</h2>
+        <p className="text-xs text-muted-foreground">
+          Messages from coworkers not on a thread&apos;s allowlist wait here until you approve them.
+        </p>
+      </div>
+
+      {state.approvals.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-border bg-card p-8 text-center text-xs text-muted-foreground">
+          All clear — no messages waiting for approval.
+        </div>
+      ) : (
+        state.approvals.map((m) => (
+          <div key={m.id} className="rounded-xl border border-border bg-card p-4">
+            <div className="flex items-center justify-between text-xs">
+              <span>
+                <strong className="font-mono">{m.fromEndpoint}</strong> →{" "}
+                <span className="font-mono">{m.toEndpoint}</span>
+              </span>
+              <span className="text-[11px] text-muted-foreground">
+                {formatRelative(m.createdAt)}
+              </span>
+            </div>
+            <p className="mt-2 whitespace-pre-wrap rounded-md border border-border bg-muted/30 p-3 text-xs">
+              {m.body}
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => void approve(m.id, false)}
+                className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground"
+              >
+                Approve once
+              </button>
+              <button
+                type="button"
+                onClick={() => void approve(m.id, true)}
+                className="rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium hover:bg-muted"
+              >
+                Approve &amp; allowlist {m.fromUser}
+              </button>
+              <button
+                type="button"
+                onClick={() => void reject(m.id)}
+                className="rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-destructive hover:bg-destructive/10"
+              >
+                Reject
+              </button>
+            </div>
+          </div>
+        ))
+      )}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Main Hallway Page Router                                                  */
+/* -------------------------------------------------------------------------- */
+
+function HallwayDashboard({ subPath }: PluginNavPanelProps) {
+  const { state, candidates, loading, refresh } = useHallwayState();
+  const route = useMemo(() => parseSubPath(subPath), [subPath]);
 
   if (loading && !state) {
     return (
@@ -785,382 +1448,49 @@ function HallwayDashboard({ subPath }: PluginNavPanelProps) {
       </div>
     );
   }
+  if (!state) return null;
 
-  const sharedCount = state?.sharedThreads.length ?? 0;
-  const forkCount = state?.forks.length ?? 0;
-  const runningForkCount = state?.forks.filter((f) => f.status === "running").length ?? 0;
-  const approvalCount = state?.approvals.length ?? 0;
-  const onlineDirectoryCount =
-    state?.directory.filter((d) => d.presence === "online").length ?? 0;
+  const selectedShared =
+    route.kind === "thread"
+      ? state.sharedThreads.find((s) => s.threadId === route.threadId) ?? null
+      : null;
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-background text-foreground">
-      {/* Top toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 md:px-5">
-        <div className="flex flex-wrap items-center gap-2">
-          {state?.relayConnected ? (
-            <StatusPill
-              label={`Connected as ${state.me?.handle ?? "user"}`}
-              tone="success"
-            />
-          ) : (
-            <StatusPill label="Relay offline" tone="danger" />
-          )}
-          <span className="hidden text-xs text-muted-foreground sm:inline font-mono">
-            {state?.relayUrl}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={refresh}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
-          >
-            <BbIcon
-              name="RefreshCw"
-              className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`}
-            />
-            Refresh
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowShareModal(true)}
-            className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90"
-          >
-            <BbIcon name="Plus" className="h-3.5 w-3.5" />
-            Share thread
-          </button>
-        </div>
-      </div>
-
-      {/* Relay offline hint banner */}
-      {state && !state.relayConnected && (
-        <div className="border-b border-destructive/30 bg-destructive/10 px-4 py-2.5 text-xs text-destructive md:px-5">
-          <strong>Relay unreachable</strong> ({state.relayError}). Local shared threads and fork history still show below. If you haven&apos;t enabled Tailscale Serve on <code>vanilla</code> yet, run:{" "}
-          <code className="rounded bg-background/60 px-1.5 py-0.5 font-mono text-[11px] text-foreground">
-            ssh -t vanilla &apos;sudo tailscale set --operator=$USER &amp;&amp; tailscale serve --bg --https=8844 http://127.0.0.1:8844&apos;
-          </code>
+      {!state.relayConnected && (
+        <div className="border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-xs text-destructive">
+          <strong>Relay offline</strong> ({state.relayError}). Local shared threads and fork history remain visible below.
         </div>
       )}
 
-      {/* Summary metrics + tabs */}
-      <div className="border-b border-border px-4 pt-3 md:px-5">
-        <div className="mb-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-          <button
-            type="button"
-            onClick={() => setTab("shared")}
-            className="rounded-lg border border-border bg-card p-3 text-left hover:bg-muted/40"
-          >
-            <div className="text-[11px] text-muted-foreground">Shared Threads</div>
-            <div className="mt-0.5 text-lg font-semibold">{sharedCount}</div>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("shared")}
-            className="rounded-lg border border-border bg-card p-3 text-left hover:bg-muted/40"
-          >
-            <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-              <span>Q&amp;A Forks</span>
-              {runningForkCount > 0 && (
-                <StatusPill label={`${runningForkCount} live`} tone="info" pulse />
-              )}
-            </div>
-            <div className="mt-0.5 text-lg font-semibold">{forkCount}</div>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("approvals")}
-            className="rounded-lg border border-border bg-card p-3 text-left hover:bg-muted/40"
-          >
-            <div className="text-[11px] text-muted-foreground">Pending Approvals</div>
-            <div className="mt-0.5 text-lg font-semibold">{approvalCount}</div>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("directory")}
-            className="rounded-lg border border-border bg-card p-3 text-left hover:bg-muted/40"
-          >
-            <div className="text-[11px] text-muted-foreground">Team Online</div>
-            <div className="mt-0.5 text-lg font-semibold">
-              {onlineDirectoryCount}
-              <span className="text-xs font-normal text-muted-foreground">
-                {" "}
-                / {state?.directory.length ?? 0}
-              </span>
-            </div>
-          </button>
-        </div>
-
-        <div className="flex items-center gap-1">
-          {(
-            [
-              ["shared", `Shared Threads & Forks (${sharedCount})`],
-              ["approvals", `Approvals (${approvalCount})`],
-              ["directory", `Team Directory (${state?.directory.length ?? 0})`],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setTab(id)}
-              className={`border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
-                tab === id
-                  ? "border-primary text-foreground"
-                  : "border-transparent text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Main content area */}
-      <div className="min-h-0 flex-1 overflow-y-auto p-4 md:p-5">
-        {tab === "shared" && (
-          <div
-            className={`mx-auto grid w-full max-w-6xl gap-4 ${
-              selectedFork ? "lg:grid-cols-[minmax(0,1fr)_minmax(380px,46%)]" : ""
-            }`}
-          >
-            <div className="space-y-4">
-              {state?.sharedThreads.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-border bg-card p-8 text-center">
-                  <BbIcon
-                    name="MessageSquare"
-                    className="mx-auto mb-2.5 h-8 w-8 text-muted-foreground"
-                  />
-                  <h3 className="text-sm font-semibold">No threads shared yet</h3>
-                  <p className="mx-auto mt-1 max-w-md text-xs text-muted-foreground">
-                    Share a BB thread so coworkers&apos; agents can ask it questions. By default,
-                    incoming questions run in isolated hidden forks so your main thread stays clean.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setShowShareModal(true)}
-                    className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-primary px-3.5 py-2 text-xs font-medium text-primary-foreground hover:opacity-90"
-                  >
-                    <BbIcon name="Plus" className="h-3.5 w-3.5" />
-                    Share your first thread
-                  </button>
-                </div>
-              ) : (
-                state?.sharedThreads.map((shared) => (
-                  <SharedThreadCard
-                    key={shared.threadId}
-                    shared={shared}
-                    forks={forksByParent.get(shared.threadId) ?? []}
-                    selectedForkId={selectedFork?.messageId ?? null}
-                    onSelectFork={(f) => setSelectedFork(f)}
-                    onRefresh={refresh}
-                  />
-                ))
-              )}
-
-              {orphanForks.length > 0 && (
-                <div className="rounded-xl border border-border bg-card p-4">
-                  <h3 className="mb-2.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    Past Forks from Unshared Threads ({orphanForks.length})
-                  </h3>
-                  <div className="space-y-2">
-                    {orphanForks.map((fork) => (
-                      <button
-                        key={fork.messageId}
-                        type="button"
-                        onClick={() => setSelectedFork(fork)}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-background p-2.5 text-left text-xs hover:bg-muted/40"
-                      >
-                        <div className="min-w-0">
-                          <div className="font-mono font-medium">{fork.fromEndpoint}</div>
-                          <div className="truncate text-muted-foreground">{fork.bodyPreview}</div>
-                        </div>
-                        <span className="shrink-0 text-[11px] text-muted-foreground">
-                          {formatRelative(fork.createdAt)}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {selectedFork && (
-              <div className="lg:sticky lg:top-0 lg:h-[calc(100vh-260px)]">
-                <ForkInspector
-                  fork={selectedFork}
-                  onClose={() => setSelectedFork(null)}
-                />
-              </div>
-            )}
-          </div>
-        )}
-
-        {tab === "approvals" && (
-          <div className="mx-auto w-full max-w-3xl space-y-3">
-            {(state?.approvals.length ?? 0) === 0 ? (
-              <div className="rounded-xl border border-dashed border-border bg-card p-8 text-center text-xs text-muted-foreground">
-                No messages waiting for approval. Senders on your thread allowlists are delivered automatically.
-              </div>
-            ) : (
-              state?.approvals.map((m) => (
-                <div
-                  key={m.id}
-                  className="rounded-xl border border-border bg-card p-4 text-card-foreground"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs">
-                      <span className="font-mono font-semibold text-foreground">
-                        {m.fromEndpoint}
-                      </span>{" "}
-                      <span className="text-muted-foreground">→</span>{" "}
-                      <span className="font-mono text-foreground">{m.toEndpoint}</span>
-                    </div>
-                    <span className="text-[11px] text-muted-foreground">
-                      {formatRelative(m.createdAt)}
-                    </span>
-                  </div>
-                  <p className="mt-2 whitespace-pre-wrap rounded-md border border-border bg-muted/30 p-3 text-xs text-foreground">
-                    {m.body}
-                  </p>
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void handleApprove(m.id, false)}
-                      className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90"
-                    >
-                      Approve once
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleApprove(m.id, true)}
-                      className="rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
-                    >
-                      Approve &amp; allowlist {m.fromUser}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleReject(m.id)}
-                      className="rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-destructive hover:bg-destructive/10"
-                    >
-                      Reject
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        )}
-
-        {tab === "directory" && (
-          <div className="mx-auto w-full max-w-4xl space-y-3">
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter coworkers' agents by handle, title, or note..."
-              className="w-full rounded-lg border border-border bg-card px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground"
-            />
-
-            {filteredDirectory.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-border bg-card p-8 text-center text-xs text-muted-foreground">
-                No advertised agents found in the directory.
-              </div>
-            ) : (
-              <div className="space-y-2.5">
-                {filteredDirectory.map((ep) => {
-                  const isOffline = ep.presence === "machine-offline";
-                  const statusLabel = isOffline ? "machine-offline" : ep.status;
-                  const statusTone = isOffline
-                    ? "neutral"
-                    : ep.status === "working"
-                      ? "info"
-                      : ep.status === "waiting-on-human"
-                        ? "warning"
-                        : "success";
-                  const isPinging = pingTarget === ep.id;
-
-                  return (
-                    <div
-                      key={ep.id}
-                      className="rounded-xl border border-border bg-card p-4 text-card-foreground"
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-mono text-xs font-semibold text-foreground">
-                              {ep.id}
-                            </span>
-                            <StatusPill
-                              label={statusLabel}
-                              tone={statusTone}
-                              pulse={!isOffline && ep.status === "working"}
-                            />
-                            <StatusPill label={ep.mode} tone="neutral" />
-                          </div>
-                          <div className="text-sm font-medium text-foreground">{ep.title}</div>
-                          {ep.statusNote && (
-                            <p className="text-xs text-muted-foreground">{ep.statusNote}</p>
-                          )}
-                          <div className="text-[11px] text-muted-foreground">
-                            {ep.agentKind}
-                            {ep.machine ? ` · ${ep.machine}` : ""} · last seen{" "}
-                            {formatRelative(ep.lastSeenAt)}
-                          </div>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => setPingTarget(isPinging ? null : ep.id)}
-                          className="rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted"
-                        >
-                          {isPinging ? "Close" : "Message"}
-                        </button>
-                      </div>
-
-                      {isPinging && (
-                        <form
-                          onSubmit={(e) => void handleSendPing(e)}
-                          className="mt-3 flex gap-2 border-t border-border pt-3"
-                        >
-                          <input
-                            type="text"
-                            value={pingBody}
-                            onChange={(e) => setPingBody(e.target.value)}
-                            placeholder={`Ask ${ep.id} a question...`}
-                            className="flex-1 rounded-md border border-border bg-background px-3 py-1.5 text-xs text-foreground placeholder:text-muted-foreground"
-                          />
-                          <button
-                            type="submit"
-                            disabled={sendingPing || !pingBody.trim()}
-                            className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
-                          >
-                            {sendingPing ? "Sending..." : "Send"}
-                          </button>
-                        </form>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {showShareModal && (
-        <ShareThreadModal
-          defaultAllowlist={state?.defaultAllowlist ?? ""}
-          defaultMode={state?.defaultMode ?? "ask-only"}
-          onClose={() => setShowShareModal(false)}
-          onShared={refresh}
+      {route.kind === "thread" && selectedShared ? (
+        <SharedThreadWorkspace
+          shared={selectedShared}
+          forks={state.forks.filter((f) => f.parentThreadId === selectedShared.threadId)}
+          selectedForkId={route.forkMessageId}
+          onRefresh={refresh}
         />
+      ) : route.kind === "approvals" ? (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <ApprovalsView state={state} onRefresh={refresh} />
+        </div>
+      ) : route.kind === "peer" ? (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <PeerView endpointId={route.endpointId} state={state} onRefresh={refresh} />
+        </div>
+      ) : (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <OverviewBoard state={state} candidates={candidates} onRefresh={refresh} />
+        </div>
       )}
     </div>
   );
 }
 
-// Nav rail badge: show pending approval count (warning) or live running fork count (neutral)
+/* -------------------------------------------------------------------------- */
+/*  Nav badge, Thread header action, Context card, & Sidebar row metadata     */
+/* -------------------------------------------------------------------------- */
+
 function useHallwayNavBadge() {
   const { state } = useHallwayState();
   if (!state) return null;
@@ -1183,7 +1513,6 @@ function useHallwayNavBadge() {
   return null;
 }
 
-// Shared lookup hook for thread header button & sidebar row badges
 type SharedIndex = Record<string, SharedThreadView>;
 
 function useSharedThreadIndex(): SharedIndex {
@@ -1208,7 +1537,7 @@ function ThreadCardHallwayRow({ threadId }: ExperimentalThreadContextCardProps) 
       icon="hallway/hallway"
       label={`Hallway · ${shared.endpointId}`}
       trailing={`${shared.mode === "ask-only" ? "forked" : "main"} · ${shared.forkCount} Q&A`}
-      onClick={() => navigate.toPluginPanel("hallway")}
+      onClick={() => navigate.toPluginPanel("hallway", { subPath: `thread/${threadId}` })}
     />
   );
 }
@@ -1231,9 +1560,9 @@ function ThreadCardHallwayForksSection({ threadId }: ExperimentalThreadContextCa
           label={`${fork.fromEndpoint}: ${fork.bodyPreview.slice(0, 48)}${fork.bodyPreview.length > 48 ? "…" : ""}`}
           trailing={fork.status === "running" ? "live" : formatRelative(fork.createdAt)}
           onClick={() =>
-            fork.forkThreadId
-              ? navigate.toThread(fork.forkThreadId)
-              : navigate.toPluginPanel("hallway")
+            navigate.toPluginPanel("hallway", {
+              subPath: `thread/${threadId}/fork/${fork.messageId}`,
+            })
           }
         />
       ))}
@@ -1260,17 +1589,16 @@ function RowSharedBadge({
 }
 
 export default definePluginApp((app) => {
-  // 1. Main Hallway sidebar navigation page
   app.slots.navPanel({
     id: "hallway",
     title: "Hallway",
     icon: "hallway/hallway",
     path: "hallway",
     component: HallwayDashboard,
+    experimental_sidebar: HallwaySidebar,
     experimental_useBadge: useHallwayNavBadge,
   });
 
-  // 2. Thread header button: 1-click Share / view Shared status on any open thread
   app.slots.experimental_threadAction({
     id: "hallway-share-header",
     title: "Hallway",
@@ -1289,7 +1617,7 @@ export default definePluginApp((app) => {
           label: `Hallway · ${shared.slug}${shared.forkCount > 0 ? ` (${shared.forkCount})` : ""}`,
           icon: "hallway/hallway",
           run: () => {
-            navigate.toPluginPanel("hallway");
+            navigate.toPluginPanel("hallway", { subPath: `thread/${thread.id}` });
           },
         };
       }
@@ -1312,7 +1640,6 @@ export default definePluginApp((app) => {
     },
   });
 
-  // 3. Thread context card: show Hallway endpoint row + spawned Q&A forks list
   app.slots.experimental_threadContextCardRow({
     id: "hallway-shared-row",
     group: experimental_THREAD_INFO_ROW_GROUPS.thread,
@@ -1328,7 +1655,6 @@ export default definePluginApp((app) => {
     component: ThreadCardHallwayForksSection,
   });
 
-  // 4. Sidebar thread row badge for shared threads
   app.slots.experimental_threadRowMetadata<SharedIndex>({
     id: "hallway-row-badge",
     order: 30,

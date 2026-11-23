@@ -79,6 +79,7 @@ const sharedThreadViewSchema = z.object({
   threadStatus: z.string(),
   providerId: z.string().nullable(),
   projectId: z.string().nullable(),
+  projectName: z.string().nullable(),
   relayPresence: presenceSchema.nullable(),
   relayStatus: statusSchema.nullable(),
   forkCount: z.number(),
@@ -126,6 +127,7 @@ const candidateThreadSchema = z.object({
   title: z.string(),
   status: z.string(),
   projectId: z.string().nullable(),
+  projectName: z.string().nullable(),
   providerId: z.string().nullable(),
   updatedAt: z.number().nullable(),
   alreadyShared: z.boolean(),
@@ -673,6 +675,20 @@ export default async function plugin(bb: BbPluginApi) {
 
       const dirById = new Map(directory.map((e) => [e.id, e]));
 
+      // Fetch project names for readable badges
+      const projectNames = new Map<string, string>();
+      try {
+        const projects = await bb.sdk.projects.list({
+          includePersonal: true,
+          signal: ctx.experimental_signal,
+        });
+        for (const p of projects) {
+          projectNames.set(p.id, p.name);
+        }
+      } catch {
+        // ignore
+      }
+
       // Enrich shared threads with live BB thread status/title
       const threadIds = sharedRows.map((r) => r.thread_id);
       const bbThreadsById = new Map<
@@ -734,6 +750,7 @@ export default async function plugin(bb: BbPluginApi) {
         const bbThread = bbThreadsById.get(r.thread_id);
         const remote = dirById.get(r.endpoint_id);
         const threadForks = forks.filter((f) => f.parentThreadId === r.thread_id);
+        const projId = bbThread?.projectId ?? null;
         return {
           threadId: r.thread_id,
           endpointId: r.endpoint_id,
@@ -745,7 +762,8 @@ export default async function plugin(bb: BbPluginApi) {
           statusNote: r.status_note,
           threadStatus: bbThread?.status ?? "unknown",
           providerId: bbThread?.providerId ?? null,
-          projectId: bbThread?.projectId ?? null,
+          projectId: projId,
+          projectName: projId ? (projectNames.get(projId) ?? null) : null,
           relayPresence: remote?.presence ?? null,
           relayStatus: remote?.status ?? null,
           forkCount: threadForks.length,
@@ -771,18 +789,25 @@ export default async function plugin(bb: BbPluginApi) {
 
     async candidate_threads(_input, ctx) {
       const sharedSet = new Set(listSharedRows().map((r) => r.thread_id));
-      const threads = await bb.sdk.threads.list({
-        archived: false,
-        includeHidden: false,
-        limit: 40,
-        signal: ctx.experimental_signal,
-      });
+      const [threads, projects] = await Promise.all([
+        bb.sdk.threads.list({
+          archived: false,
+          includeHidden: false,
+          limit: 50,
+          signal: ctx.experimental_signal,
+        }),
+        bb.sdk.projects
+          .list({ includePersonal: true, signal: ctx.experimental_signal })
+          .catch(() => []),
+      ]);
+      const projNames = new Map(projects.map((p) => [p.id, p.name]));
       return {
         threads: threads.map((t) => ({
           id: t.id,
           title: t.title || t.id,
           status: t.status,
           projectId: t.projectId ?? null,
+          projectName: t.projectId ? (projNames.get(t.projectId) ?? null) : null,
           providerId: t.providerId ?? null,
           updatedAt: t.updatedAt ?? null,
           alreadyShared: sharedSet.has(t.id),

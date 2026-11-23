@@ -48,7 +48,7 @@ hallway send carl/payments "What port does stripe-mock use?" --wait 30
 ### 3. `bb` Plugin (`bb-plugin-hallway`)
 
 ```bash
-bb plugin install https://github.com/shmall27/hallway --plugin hallway
+bb plugin install https://github.com/not-pizza/hallway --plugin hallway
 
 bb hallway whoami
 bb hallway share --allow carl,james --mode ask-only

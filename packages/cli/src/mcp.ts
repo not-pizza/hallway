@@ -34,7 +34,7 @@ const TOOLS = [
       properties: {
         owner: {
           type: "string",
-          description: "Optional coworker handle to filter by (e.g. 'sam', 'andre')",
+          description: "Optional coworker handle to filter by (e.g. 'sam', 'carl')",
         },
         query: {
           type: "string",
@@ -135,7 +135,7 @@ const TOOLS = [
         allowlist: {
           type: "array",
           items: { type: "string" },
-          description: "Coworker handles allowed to deliver automatically (e.g. ['sam', 'chris']). Default [] requires manual approval.",
+          description: "Coworker handles allowed to deliver automatically (e.g. ['sam', 'carl']). Default [] requires manual approval.",
         },
         mode: {
           type: "string",

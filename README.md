@@ -27,28 +27,31 @@ ssh vanilla 'sudo tailscale set --operator=$USER && tailscale serve --bg --https
 
 Directory UI & API will be live at `https://vanilla.tail1fe69a.ts.net:8844` (tailnet-only, zero bearer tokens needed).
 
-### 2. CLI (`hallway`)
+### 2. One-line CLI / MCP install (from relay)
+
+```bash
+curl -fsSL https://vanilla.tail1fe69a.ts.net:8844/install.sh | sh
+```
+
+Or build from source:
 
 ```bash
 pnpm install && pnpm build
-# Link CLI locally:
 ln -sf "$(pwd)/packages/cli/dist/cli.js" ~/.local/bin/hallway
 
 hallway whoami
-hallway advertise my-task --title "Auth refactor" --allow andre,chris --mode ask-only
+hallway advertise my-task --title "Auth refactor" --allow carl,james --mode ask-only
 hallway agents
-hallway send andre/payments "What port does stripe-mock use?" --wait 30
+hallway send carl/payments "What port does stripe-mock use?" --wait 30
 ```
 
 ### 3. `bb` Plugin (`bb-plugin-hallway`)
 
 ```bash
-cd packages/bb-plugin-hallway
-bb plugin build
-bb plugin install . --yes
+bb plugin install https://github.com/shmall27/hallway --plugin hallway
 
 bb hallway whoami
-bb hallway share --allow andre,chris --mode ask-only
+bb hallway share --allow carl,james --mode ask-only
 bb hallway agents
 bb hallway approvals
 ```

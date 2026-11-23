@@ -268,7 +268,7 @@ function ShareThreadModal({
               type="text"
               value={allowRaw}
               onChange={(e) => setAllowRaw(e.target.value)}
-              placeholder="andre, chris"
+              placeholder="carl, james"
               className="w-full rounded-md border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground"
             />
           </div>
@@ -475,7 +475,7 @@ function SharedThreadCard({
                 type="text"
                 value={allowRaw}
                 onChange={(e) => setAllowRaw(e.target.value)}
-                placeholder="andre, chris"
+                placeholder="carl, james"
                 className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground"
               />
             </div>

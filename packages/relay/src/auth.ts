@@ -5,6 +5,7 @@ import { RelayError, type RelayStore } from "./db.js";
 export interface AuthOptions {
   allowDevAuth: boolean;
   trustTailscaleHeaders: boolean;
+  allowedUsers?: ReadonlySet<string>;
 }
 
 function getHeader(req: IncomingMessage, name: string): string | undefined {
@@ -16,6 +17,19 @@ function getHeader(req: IncomingMessage, name: string): string | undefined {
 function isLoopbackAddress(addr: string | undefined): boolean {
   if (!addr) return false;
   return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+}
+
+function enforceAllowedUser(user: UserInfo, options: AuthOptions): UserInfo {
+  if (options.allowedUsers && options.allowedUsers.size > 0) {
+    if (!options.allowedUsers.has(user.handle)) {
+      throw new RelayError(
+        403,
+        "user_not_allowed",
+        `Account "${user.handle}" is not enabled on this Hallway relay.`,
+      );
+    }
+  }
+  return user;
 }
 
 export function authenticateRequest(
@@ -32,8 +46,12 @@ export function authenticateRequest(
       const login = tsLogin.trim();
       const handle = normalizeHandle(login);
       const displayName = getHeader(req, "tailscale-user-name")?.trim() || handle;
-      store.upsertUser(handle, login, displayName);
-      return { handle, login, displayName, authMethod: "tailscale" };
+      const user = enforceAllowedUser(
+        { handle, login, displayName, authMethod: "tailscale" },
+        options,
+      );
+      store.upsertUser(user.handle, user.login, user.displayName);
+      return user;
     }
   }
 
@@ -46,8 +64,12 @@ export function authenticateRequest(
       if (!verified) {
         throw new RelayError(401, "invalid_token", "Invalid bearer token");
       }
-      store.upsertUser(verified.handle, verified.login, verified.displayName);
-      return { ...verified, authMethod: "bearer" };
+      const user = enforceAllowedUser(
+        { ...verified, authMethod: "bearer" },
+        options,
+      );
+      store.upsertUser(user.handle, user.login, user.displayName);
+      return user;
     }
   }
 
@@ -56,13 +78,17 @@ export function authenticateRequest(
     const devUser = getHeader(req, "x-hallway-dev-user");
     if (devUser && devUser.trim()) {
       const handle = normalizeHandle(devUser);
-      store.upsertUser(handle, `${handle}@dev`, handle);
-      return {
-        handle,
-        login: `${handle}@dev`,
-        displayName: handle,
-        authMethod: "dev",
-      };
+      const user = enforceAllowedUser(
+        {
+          handle,
+          login: `${handle}@dev`,
+          displayName: handle,
+          authMethod: "dev",
+        },
+        options,
+      );
+      store.upsertUser(user.handle, user.login, user.displayName);
+      return user;
     }
   }
 

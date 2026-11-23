@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
@@ -22,6 +23,9 @@ export interface RelayServerOptions {
   port?: number;
   allowDevAuth?: boolean;
   trustTailscaleHeaders?: boolean;
+  allowedUsers?: string[];
+  cliBundlePath?: string;
+  publicBaseUrl?: string;
   rateLimitPerMinute?: number;
   nowFn?: () => number;
 }
@@ -102,7 +106,64 @@ export async function startRelayServer(options: RelayServerOptions): Promise<Run
   const authOpts = {
     allowDevAuth: options.allowDevAuth ?? false,
     trustTailscaleHeaders: options.trustTailscaleHeaders ?? true,
+    allowedUsers:
+      options.allowedUsers && options.allowedUsers.length > 0
+        ? new Set(options.allowedUsers.map((u) => u.trim().toLowerCase()).filter(Boolean))
+        : undefined,
   };
+
+  const renderInstallScript = (baseUrl: string) => `#!/usr/bin/env sh
+set -eu
+
+RELAY_URL="${baseUrl}"
+INSTALL_LIB="$HOME/.local/lib/hallway"
+INSTALL_BIN="$HOME/.local/bin"
+CONFIG_DIR="$HOME/.config/hallway"
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "Error: Node.js 22+ is required. Install Node 22+ and re-run." >&2
+  exit 1
+fi
+
+NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+if [ "$NODE_MAJOR" -lt 22 ]; then
+  echo "Error: Node.js 22+ is required (found $(node -v))." >&2
+  exit 1
+fi
+
+mkdir -p "$INSTALL_LIB" "$INSTALL_BIN" "$CONFIG_DIR"
+
+echo "Downloading hallway CLI from $RELAY_URL..."
+curl -fsSL "$RELAY_URL/dist/hallway.mjs" -o "$INSTALL_LIB/hallway.mjs"
+
+cat > "$INSTALL_BIN/hallway" <<'EOF'
+#!/usr/bin/env sh
+exec node --no-warnings "$HOME/.local/lib/hallway/hallway.mjs" "$@"
+EOF
+chmod +x "$INSTALL_BIN/hallway"
+
+cat > "$CONFIG_DIR/config.json" <<EOF
+{
+  "url": "$RELAY_URL"
+}
+EOF
+chmod 600 "$CONFIG_DIR/config.json"
+
+echo ""
+echo "Installed hallway to $INSTALL_BIN/hallway"
+case ":$PATH:" in
+  *":$INSTALL_BIN:"*) ;;
+  *) echo "Note: add $INSTALL_BIN to your PATH (e.g. export PATH=\\"\\$HOME/.local/bin:\\$PATH\\")" ;;
+esac
+
+echo ""
+"$INSTALL_BIN/hallway" whoami || true
+echo ""
+echo "Next steps:"
+echo "  Claude Code:  claude mcp add hallway -- $INSTALL_BIN/hallway mcp --channel"
+echo "  Cursor MCP:   command=$INSTALL_BIN/hallway  args=[\\"mcp\\"]"
+echo "  List agents:  $INSTALL_BIN/hallway agents"
+`;
 
   const activeSseResponses = new Set<ServerResponse>();
 
@@ -118,6 +179,35 @@ export async function startRelayServer(options: RelayServerOptions): Promise<Run
       }
 
       const user = authenticateRequest(req, store, authOpts);
+
+      // Self-hosted single-file CLI installer & bundle (tailnet-authenticated)
+      if (method === "GET" && pathname === "/install.sh") {
+        const baseUrl =
+          options.publicBaseUrl?.replace(/\/+$/, "") ||
+          `https://${req.headers.host ?? "vanilla.tail1fe69a.ts.net:8844"}`;
+        const script = renderInstallScript(baseUrl);
+        res.writeHead(200, {
+          "content-type": "text/x-shellscript; charset=utf-8",
+          "content-length": Buffer.byteLength(script),
+          "cache-control": "no-store",
+        });
+        res.end(script);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/dist/hallway.mjs") {
+        if (!options.cliBundlePath || !existsSync(options.cliBundlePath)) {
+          throw new RelayError(404, "bundle_not_found", "CLI bundle not available on this relay");
+        }
+        const js = readFileSync(options.cliBundlePath);
+        res.writeHead(200, {
+          "content-type": "application/javascript; charset=utf-8",
+          "content-length": js.length,
+          "cache-control": "no-store",
+        });
+        res.end(js);
+        return;
+      }
 
       // HTML directory at /
       if (method === "GET" && pathname === "/") {

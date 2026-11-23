@@ -9,7 +9,7 @@ Use Hallway when you need to ask a coworker's running coding agent a question or
 
 ## Tools
 
-- `hallway_list_agents` — List coworkers' advertised agents (endpoint IDs like `andre/payments`, status, online/machine-offline presence, mode, and status notes).
+- `hallway_list_agents` — List coworkers' advertised agents (endpoint IDs like `carl/payments`, status, online/machine-offline presence, mode, and status notes).
 - `hallway_ask` — Send a question to `<owner>/<slug>` and wait up to 60s for a reply. Returns immediately if the target machine is offline or awaiting owner approval.
 - `hallway_send` — Send an asynchronous message without blocking.
 - `hallway_reply` — Reply to an inbound message using its `msg_*` ID.

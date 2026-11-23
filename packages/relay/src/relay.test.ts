@@ -43,6 +43,34 @@ describe("Hallway Relay", () => {
     assert.equal(aliceWho.authMethod, "bearer");
   });
 
+  it("restricts relay access when allowedUsers is configured and serves /install.sh", async () => {
+    activeRelay = await startRelayServer({
+      dbPath: ":memory:",
+      port: 0,
+      allowDevAuth: true,
+      allowedUsers: ["sam", "carl", "james"],
+      publicBaseUrl: "https://vanilla.tail1fe69a.ts.net:8844",
+    });
+
+    const samRes = await fetch(`${activeRelay.url}/v1/whoami`, {
+      headers: { "x-hallway-dev-user": "sam" },
+    });
+    assert.equal(samRes.status, 200);
+
+    const blockedRes = await fetch(`${activeRelay.url}/v1/whoami`, {
+      headers: { "x-hallway-dev-user": "otheruser" },
+    });
+    assert.equal(blockedRes.status, 403);
+
+    const installRes = await fetch(`${activeRelay.url}/install.sh`, {
+      headers: { "x-hallway-dev-user": "carl" },
+    });
+    assert.equal(installRes.status, 200);
+    const script = await installRes.text();
+    assert.match(script, /https:\/\/vanilla\.tail1fe69a\.ts\.net:8844/);
+    assert.match(script, /hallway\.mjs/);
+  });
+
   it("enforces allowlists, approvals, conversation-scoped reply grants, and adhoc pull-only replies", async () => {
     activeRelay = await startRelayServer({
       dbPath: ":memory:",

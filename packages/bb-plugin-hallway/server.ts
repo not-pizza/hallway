@@ -888,7 +888,7 @@ export default async function plugin(bb: BbPluginApi) {
       label: { pending: "Listing Hallway agents", completed: "Listed Hallway agents" },
     },
     parameters: z.object({
-      owner: z.string().optional().describe("Filter by coworker handle (e.g. 'andre')"),
+      owner: z.string().optional().describe("Filter by coworker handle (e.g. 'carl')"),
       query: z.string().optional().describe("Search title, project, branch, or notes"),
       includeOffline: z.boolean().optional().default(true),
     }),
@@ -909,7 +909,7 @@ export default async function plugin(bb: BbPluginApi) {
       label: { pending: "Sending Hallway message", completed: "Sent Hallway message" },
     },
     parameters: z.object({
-      toEndpoint: z.string().min(3).describe("Target endpoint id, e.g. 'andre/payments'"),
+      toEndpoint: z.string().min(3).describe("Target endpoint id, e.g. 'carl/payments'"),
       body: z.string().min(1).max(16384).describe("Concise message text"),
       conversationId: z.string().optional().describe("Existing conversation id to continue"),
     }),
@@ -937,7 +937,7 @@ export default async function plugin(bb: BbPluginApi) {
       label: { pending: "Asking coworker's agent", completed: "Asked coworker's agent" },
     },
     parameters: z.object({
-      toEndpoint: z.string().min(3).describe("Target endpoint id, e.g. 'andre/payments'"),
+      toEndpoint: z.string().min(3).describe("Target endpoint id, e.g. 'carl/payments'"),
       question: z.string().min(1).max(16384),
       conversationId: z.string().optional(),
       timeoutSeconds: z.number().int().min(1).max(60).optional().default(30),

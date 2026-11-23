@@ -55,9 +55,13 @@ bb hallway approvals
 
 ### 4. Claude Code outside `bb` (MCP + Channels)
 
+Register once:
+
 ```bash
-claude mcp add hallway -- hallway mcp --endpoint sam/my-task --channel
+claude mcp add hallway -- hallway mcp --channel
 ```
+
+Then ask coworkers' agents naturally (`hallway_list_agents` / `hallway_ask_agent`), or tell Claude *"share this session on Hallway as `my-task` for sam"* — calling `hallway_advertise` activates live channel push delivery immediately without restarting Claude Code.
 
 ### 5. Codex CLI outside `bb`
 

@@ -129,6 +129,7 @@ const candidateThreadSchema = z.object({
   projectId: z.string().nullable(),
   projectName: z.string().nullable(),
   providerId: z.string().nullable(),
+  pinned: z.boolean(),
   updatedAt: z.number().nullable(),
   alreadyShared: z.boolean(),
 });
@@ -793,7 +794,7 @@ export default async function plugin(bb: BbPluginApi) {
         bb.sdk.threads.list({
           archived: false,
           includeHidden: false,
-          limit: 50,
+          limit: 500,
           signal: ctx.experimental_signal,
         }),
         bb.sdk.projects
@@ -801,14 +802,27 @@ export default async function plugin(bb: BbPluginApi) {
           .catch(() => []),
       ]);
       const projNames = new Map(projects.map((p) => [p.id, p.name]));
+
+      // Sort: active/running first, then pinned, then most recently updated
+      const sorted = [...threads].sort((a, b) => {
+        const aActive = a.status === "active" ? 1 : 0;
+        const bActive = b.status === "active" ? 1 : 0;
+        if (aActive !== bActive) return bActive - aActive;
+        const aPinned = a.pinnedAt ? 1 : 0;
+        const bPinned = b.pinnedAt ? 1 : 0;
+        if (aPinned !== bPinned) return bPinned - aPinned;
+        return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+      });
+
       return {
-        threads: threads.map((t) => ({
+        threads: sorted.map((t) => ({
           id: t.id,
-          title: t.title || t.id,
+          title: t.title || t.titleFallback || t.id,
           status: t.status,
           projectId: t.projectId ?? null,
           projectName: t.projectId ? (projNames.get(t.projectId) ?? null) : null,
           providerId: t.providerId ?? null,
+          pinned: Boolean(t.pinnedAt),
           updatedAt: t.updatedAt ?? null,
           alreadyShared: sharedSet.has(t.id),
         })),

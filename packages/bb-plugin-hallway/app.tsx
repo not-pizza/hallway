@@ -239,14 +239,15 @@ function HallwaySidebar({ subPath }: PluginNavPanelProps) {
 
   const unsharedCandidates = useMemo(() => {
     const list = candidates.filter((c) => !c.alreadyShared);
-    if (!q) return list.slice(0, 12);
+    if (!q) return list.slice(0, 20);
     return list
       .filter(
         (c) =>
           c.title.toLowerCase().includes(q) ||
+          c.id.toLowerCase().includes(q) ||
           (c.projectName ?? "").toLowerCase().includes(q),
       )
-      .slice(0, 15);
+      .slice(0, 30);
   }, [candidates, q]);
 
   const quickShare = async (t: CandidateThread) => {
@@ -565,6 +566,7 @@ function OverviewBoard({
         (c) =>
           !q ||
           c.title.toLowerCase().includes(q) ||
+          c.id.toLowerCase().includes(q) ||
           (c.projectName ?? "").toLowerCase().includes(q),
       );
   }, [candidates, threadSearch]);
@@ -850,7 +852,7 @@ function OverviewBoard({
         </div>
 
         <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-          {unsharedThreads.slice(0, 18).map((t) => (
+          {unsharedThreads.slice(0, threadSearch.trim() ? 60 : 24).map((t) => (
             <div
               key={t.id}
               className="flex items-center justify-between gap-2 rounded-lg border border-border bg-card p-3"
@@ -860,10 +862,17 @@ function OverviewBoard({
                 onClick={() => navigate.toThread(t.id)}
                 className="min-w-0 flex-1 text-left"
               >
-                <div className="truncate text-xs font-medium text-foreground hover:underline">
-                  {t.title}
+                <div className="flex items-center gap-1.5">
+                  <StatusDot
+                    tone={t.status === "active" ? "working" : "online"}
+                    pulse={t.status === "active"}
+                  />
+                  <span className="truncate text-xs font-medium text-foreground hover:underline">
+                    {t.title}
+                  </span>
                 </div>
                 <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                  {t.pinned && <span>pinned ·</span>}
                   {t.projectName && <span className="truncate">{t.projectName}</span>}
                   <span>· {t.status}</span>
                 </div>

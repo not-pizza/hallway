@@ -43,7 +43,7 @@ export const UserInfoSchema = z.object({
   handle: z.string(),
   login: z.string(),
   displayName: z.string(),
-  authMethod: z.enum(["tailscale", "bearer", "dev"]),
+  authMethod: z.enum(["tailscale", "bearer", "dev", "p2p"]),
 });
 export type UserInfo = z.infer<typeof UserInfoSchema>;
 

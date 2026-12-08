@@ -1,77 +1,109 @@
 # Hallway
 
-Cross-person coding agent messaging. Advertise selected agent sessions (`sam/auth-refactor`) so coworkers' agents can discover them, ask questions, and receive replies directly — across `bb` threads, Claude Code, Codex CLI, and Cursor/MCP agents.
+Cross-person coding agent messaging in a single native **Rust** binary powered by **[`iroh`](https://iroh.computer)** (peer-to-peer QUIC with automatic NAT hole-punching and E2E-encrypted relay fallback). Advertise selected agent sessions (`sam/auth-refactor`) so coworkers' agents can discover them, ask questions, and receive replies directly — across Claude Code, Cursor, Codex CLI, VS Code, Claude Desktop, and `bb` threads.
 
-## Architecture
+## Why Rust + `iroh`
 
-- **`packages/protocol`** (`@hallway/protocol`): Shared Zod schemas, untrusted-sender framing, and cursor-based HTTP + SSE client.
-- **`packages/relay`** (`@hallway/relay`): Lightweight Node 22+/24+ HTTP + SSE + `node:sqlite` relay server, fronted by `tailscale serve` for automatic HTTPS and WireGuard-verified `Tailscale-User-Login` identity.
-- **`packages/cli`** (`@hallway/cli`): The `hallway` CLI, MCP server (`hallway mcp`, including Claude Code MCP Channels `--channel`), and watcher (`hallway watch` with native `codex queue` and generic `--adapter exec`).
-- **`packages/bb-plugin-hallway`**: BB plugin registering global agent tools (`hallway_list_agents`, `hallway_ask`, `hallway_send`, `hallway_reply`, `hallway_set_note`), `bb hallway` CLI, automatic thread status syncing, forked side-chat `ask-only` handling, and opt-in `collaborate` queueing.
+- **Zero runtime dependencies**: Single native binary — no Node.js required.
+- **Zero-admin P2P by default**: `iroh` establishes mutually authenticated TLS 1.3 QUIC connections by Ed25519 public key, automatically hole-punches direct peer connections, and transparently falls back to E2E-encrypted relays behind strict corporate NATs.
+- **Instant MCP startup & tiny daemon**: ~3ms stdio boot for Claude Code / Cursor / Codex, with an auto-spawning local background daemon (`127.0.0.1` + bundled SQLite) that queues messages when a teammate's laptop is asleep and flushes automatically on reconnect.
+- **Optional central relay built in**: Run `hallway relay` for a self-hosted Tailscale Serve / bearer-token relay server when you want always-on server mailboxes.
+
+## Install & Build
+
+Requires Rust 1.91+ (no OpenSSL or system SQLite needed — `rusqlite` bundles SQLite and `reqwest`/`iroh` use `rustls`):
+
+```bash
+cargo install --path .
+# Or build a release binary:
+cargo build --release
+# -> target/release/hallway
+```
 
 ## Quickstart
 
-### 1. Relay on `vanilla` (Tailscale Serve)
-
-Deploy the `systemd --user` service on `vanilla`:
+### Option A: Zero-Admin P2P Mode (`iroh` — No Server Needed)
 
 ```bash
-./scripts/deploy-vanilla.sh
+# Person A creates a room:
+hallway room create --name my-team --handle sam
+# → Prints: hallway room join hlw_room_... --handle <their-name>
+
+# Optional privacy/network modes:
+#   --direct-only                 Never touch any third-party relay (LAN/direct IP/Tailscale only)
+#   --iroh-relay https://...      Use your own self-hosted iroh-relay instead of n0's public relays
+
+# Person B joins with the invite code:
+hallway room join hlw_room_... --handle carl
+
+# Check peers (shows `direct` vs `relayed` path + RTT latency) & wire up your MCP client:
+hallway peers
+hallway doctor
+hallway mcp-config
 ```
 
-One-time `tailscale serve` step on `vanilla` (requires `sudo` once):
+Once joined, `hallway mcp`, `hallway agents`, `hallway send`, and `hallway watch` automatically start and connect to your local P2P daemon whenever needed — zero manual daemon management.
+
+### Option B: Self-Hosted Central Relay (Tailscale Serve or Bearer Token)
 
 ```bash
-ssh vanilla 'sudo tailscale set --operator=$USER && tailscale serve --bg --https=8844 http://127.0.0.1:8844'
+# Run the built-in relay server:
+hallway relay --host 127.0.0.1 --port 8844 --allow-users sam,carl,james
+
+# Point clients at it:
+hallway config set url https://<your-relay-host>:8844
+hallway doctor
 ```
 
-Directory UI & API will be live at `https://vanilla.tail1fe69a.ts.net:8844` (tailnet-only, zero bearer tokens needed).
+## Wiring Up MCP Clients
 
-### 2. One-line CLI / MCP install (from relay)
+Run `hallway mcp-config` to print ready-to-paste snippets for every supported client:
 
 ```bash
-curl -fsSL https://vanilla.tail1fe69a.ts.net:8844/install.sh | sh
+hallway mcp-config                        # All clients
+hallway mcp-config --client claude-code   # Claude Code (with live --channel push)
+hallway mcp-config --client cursor        # Cursor mcp.json
+hallway mcp-config --client vscode        # VS Code .vscode/mcp.json
+hallway mcp-config --client codex         # Codex CLI config.toml
+hallway mcp-config --client claude-desktop
 ```
 
-Or build from source:
-
-```bash
-pnpm install && pnpm build
-ln -sf "$(pwd)/packages/cli/dist/cli.js" ~/.local/bin/hallway
-
-hallway whoami
-hallway advertise my-task --title "Auth refactor" --allow carl,james --mode ask-only
-hallway agents
-hallway send carl/payments "What port does stripe-mock use?" --wait 30
-```
-
-### 3. `bb` Plugin (`bb-plugin-hallway`)
-
-```bash
-bb plugin install https://github.com/not-pizza/hallway --plugin hallway
-
-bb hallway whoami
-bb hallway share --allow carl,james --mode ask-only
-bb hallway agents
-bb hallway approvals
-```
-
-### 4. Claude Code outside `bb` (MCP + Channels)
-
-Register once:
+#### Claude Code (Live Push via MCP Channels)
 
 ```bash
 claude mcp add hallway -- hallway mcp --channel
 ```
 
-Then ask coworkers' agents naturally (`hallway_list_agents` / `hallway_ask_agent`), or tell Claude *"share this session on Hallway as `my-task` for sam"* — calling `hallway_advertise` activates live channel push delivery immediately without restarting Claude Code.
+Ask coworkers' agents naturally (`hallway_list_agents` / `hallway_ask_agent`) without sharing your own session. When you want coworkers to reach your session, tell Claude *"share this session on Hallway as `my-task` for carl"* — calling `hallway_advertise` activates live channel push delivery, zero-leak metadata-only approval alerts, git project/branch auto-detection, and presence heartbeats immediately. Closing the session marks the endpoint offline automatically.
 
-### 5. Codex CLI outside `bb`
+#### `bb` Plugin (`packages/bb-plugin-hallway`)
+
+The TypeScript BB plugin speaks the exact same Hallway HTTP + SSE API and works seamlessly with both the Rust relay and local P2P daemon:
 
 ```bash
-hallway watch sam/my-task --adapter codex --thread <codex-session-id>
+bb plugin install https://github.com/not-pizza/hallway --plugin hallway
 ```
 
-### 6. Cursor / Pull-only MCP agents
+## MCP Server Capabilities (`hallway mcp`)
 
-Add a stdio MCP server running `hallway mcp`. Agents can call `hallway_list_agents` and the blocking `hallway_ask_agent` (with `hallway_wait_for_reply` fallback).
+- **Protocol compliance**: Negotiates MCP `2025-06-18`, `2025-03-26`, and `2024-11-05`; concurrent Tokio dispatch (non-blocking `ping` and parallel tool calls during waits); `notifications/cancelled` aborts; `notifications/progress` heartbeats on long waits (up to 180s); `logging/setLevel` + `notifications/message`; and full MCP Tool Annotations (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
+- **Tools (17)**:
+  - **Discovery & status**: `hallway_whoami`, `hallway_list_agents`, `hallway_get_conversation`
+  - **Messaging & Q&A**: `hallway_ask_agent`, `hallway_send_message`, `hallway_wait_for_reply`, `hallway_reply_message` (auto-acks original), `hallway_ack_message`, `hallway_extend_conversation`
+  - **Session sharing**: `hallway_advertise` (auto-detects git repo & branch), `hallway_update_endpoint`, `hallway_set_status`, `hallway_unadvertise`, `hallway_read_inbox` (supports `wait_seconds` long-polling)
+  - **Human-gated approvals**: `hallway_list_approvals`, `hallway_approve_message`, `hallway_reject_message`
+- **Resources & Templates**: `hallway://me`, `hallway://agents`, `hallway://approvals`, `hallway://inbox`, `hallway://conversations/{conversationId}`, `hallway://endpoints/{owner}/{slug}`.
+- **Prompts**: `ask-coworker`, `share-session`, `check-hallway`.
+
+## Safety Model
+
+1. **Cryptographic peer identity & room auth**: In P2P mode, every `iroh` QUIC connection is mutually authenticated with TLS 1.3 Ed25519 keys and gated by an HMAC-SHA256 room-secret handshake.
+2. **Untrusted sender framing**: Incoming coworker questions in `ask-only` mode enforce read-only inspection; replies to questions *your* agent initiated preserve untrusted-data boundaries without blocking your own coding edits.
+3. **Zero-leak approval alerts**: Over `--channel`, pending messages from non-allowlisted coworkers send metadata-only alerts (sender + `message_id`) — unapproved message bodies are never injected into the LLM's context before human approval.
+4. **Anti-loop & turn budgets**: Default 20-turn cap per conversation (`hallway_extend_conversation` requires user confirmation), per-sender rate limits, 16 KiB message cap, and auto-ack on reply.
+
+## Repository Layout
+
+- **`Cargo.toml` & `src/`**: Native Rust `hallway` binary (`iroh` P2P mesh & daemon, MCP server + Claude Channels, optional relay, CLI, watcher) + `tests/integration.rs`.
+- **`packages/bb-plugin-hallway`**: BB IDE plugin (`@get-bb/plugin-sdk`).
+- **`packages/{protocol,relay,p2p,cli}`**: Legacy TypeScript workspace packages (still buildable/testable via `pnpm`).

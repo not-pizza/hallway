@@ -1,12 +1,30 @@
 #!/usr/bin/env node
-import { hostname } from "node:os";
+import { existsSync } from "node:fs";
+import { homedir, hostname } from "node:os";
+import { join } from "node:path";
+import { createRoomInvite, parseRoomInvite } from "@hallway/p2p";
 import {
   formatInboundMessage,
   type EndpointMode,
   type EndpointStatus,
 } from "@hallway/protocol";
-import { createClientFromConfig, loadConfig, saveConfig } from "./config.js";
-import { runMcpServer } from "./mcp.js";
+import {
+  DEFAULT_P2P_PORT,
+  getConfigPath,
+  loadConfig,
+  loadIdentity,
+  loadOrCreateIdentity,
+  saveConfig,
+} from "./config.js";
+import {
+  ensureBackgroundDaemon,
+  getRunningDaemonStatus,
+  resolveClient,
+  startForegroundDaemon,
+  stopBackgroundDaemon,
+} from "./daemon.js";
+import { MCP_SERVER_VERSION, runMcpServer } from "./mcp.js";
+import { renderMcpConfigSnippet } from "./mcp-config.js";
 import { runWatch, type WatchAdapter } from "./watch.js";
 
 function parseArgs(argv: string[]): {
@@ -51,34 +69,46 @@ function usage(): string {
   return `hallway — cross-person coding agent messaging
 
 Usage:
-  hallway whoami [--json]
-  hallway config [show | set url <url> | set token <token>]
-  hallway agents [--owner <handle>] [--q <query>] [--online] [--json]
-  hallway advertise <slug> --title <title> [--desc <text>] [--allow <a,b|*>]
-                    [--mode ask-only|collaborate] [--status idle|working]
-                    [--agent-kind <kind>] [--project <name>] [--branch <name>]
-  hallway unadvertise <slug>
-  hallway status <slug> <idle|working|waiting-on-human|offline> [--note <text>]
-  hallway send <owner/slug> <message> [--from <owner/slug>] [--conv <id>] [--wait [sec]] [--json]
-  hallway reply <message-id> <message> [--from <owner/slug>] [--json]
-  hallway inbox <slug-or-owner/slug> [--after <seq>] [--all] [--ack] [--json]
-  hallway approvals [--endpoint <owner/slug>] [--json]
-  hallway approve <message-id> [--allow-user]
-  hallway reject <message-id>
-  hallway conv <conversation-id> [--extend <turns>] [--json]
-  hallway audit [--limit <n>] [--json]
-  hallway watch <slug-or-owner/slug> --adapter <codex|exec|stdout> [--thread <id>] [--exec <cmd>] [--mode ask-only|collaborate]
-  hallway mcp [--endpoint <owner/slug>] [--mode ask-only|collaborate] [--channel]
+  Zero-admin P2P (WebRTC — no server needed):
+    hallway room create [--name <team>] [--handle <you>] [--signaling <urls>] [--ice <urls>]
+    hallway room join <hlw_room_...> [--handle <you>]
+    hallway room show [--json]
+    hallway room leave
+    hallway peers [--json]
+    hallway daemon [start | stop | status | run]
+
+  Agents & messaging (works in both P2P and Relay mode):
+    hallway whoami [--json]
+    hallway config [show | set url <url> | set token <token> | set mode <p2p|relay>]
+    hallway agents [--owner <handle>] [--q <query>] [--online] [--json]
+    hallway advertise <slug> --title <title> [--desc <text>] [--allow <a,b|*>]
+                      [--mode ask-only|collaborate] [--status idle|working]
+                      [--agent-kind <kind>] [--project <name>] [--branch <name>]
+    hallway unadvertise <slug>
+    hallway status <slug> <idle|working|waiting-on-human|offline> [--note <text>]
+    hallway send <owner/slug> <message> [--from <owner/slug>] [--conv <id>] [--wait [sec]] [--json]
+    hallway reply <message-id> <message> [--from <owner/slug>] [--json]
+    hallway inbox <slug-or-owner/slug> [--after <seq>] [--all] [--ack] [--json]
+    hallway approvals [--endpoint <owner/slug>] [--json]
+    hallway approve <message-id> [--allow-user]
+    hallway reject <message-id>
+    hallway conv <conversation-id> [--extend <turns>] [--json]
+    hallway audit [--limit <n>] [--json]
+    hallway watch <slug-or-owner/slug> --adapter <codex|exec|stdout> [--thread <id>] [--exec <cmd>] [--mode ask-only|collaborate]
+    hallway mcp [--endpoint <owner/slug>] [--mode ask-only|collaborate] [--channel]
+    hallway doctor [--json]
+    hallway mcp-config [--client <claude-code|cursor|claude-desktop|codex|vscode|json>] [--channel] [--endpoint <slug>]
+    hallway --version
 
 Environment overrides:
-  HALLWAY_URL       Relay URL (default: https://vanilla.tail1fe69a.ts.net:8844)
+  HALLWAY_URL       Relay URL (forces relay mode; overrides P2P config)
   HALLWAY_TOKEN     Optional bearer token
   HALLWAY_DEV_USER  Dev handle (only if relay enables HALLWAY_ALLOW_DEV_AUTH=1)
 `;
 }
 
 async function resolveFullEndpoint(
-  client: ReturnType<typeof createClientFromConfig>,
+  client: Awaited<ReturnType<typeof resolveClient>>["client"],
   slugOrFull: string,
 ): Promise<string> {
   if (slugOrFull.includes("/")) return slugOrFull;
@@ -93,14 +123,30 @@ async function main() {
     console.log(usage());
     return;
   }
+  if (cmd === "-v" || cmd === "--version" || cmd === "version") {
+    console.log(`hallway ${MCP_SERVER_VERSION}`);
+    return;
+  }
 
   const { positionals, flags } = parseArgs(argv.slice(1));
   const asJson = flagBool(flags, "json");
-  const client = createClientFromConfig({
-    url: flagStr(flags, "url"),
-    token: flagStr(flags, "token"),
-    devUser: flagStr(flags, "dev-user"),
-  });
+
+  // Commands that don't require starting/connecting to a daemon or relay first
+  if (cmd === "mcp-config") {
+    const targetClient = (flagStr(flags, "client") ?? "all").toLowerCase();
+    const localBin = join(homedir(), ".local", "bin", "hallway");
+    const command = flagStr(flags, "command") ?? (existsSync(localBin) ? localBin : "hallway");
+    console.log(
+      renderMcpConfigSnippet({
+        client: targetClient,
+        command,
+        endpoint: flagStr(flags, "endpoint"),
+        channel: flagBool(flags, "channel"),
+        url: flagStr(flags, "url"),
+      }),
+    );
+    return;
+  }
 
   if (cmd === "config") {
     const sub = positionals[0] ?? "show";
@@ -113,16 +159,272 @@ async function main() {
       const key = positionals[1];
       const val = positionals[2];
       if (!key || !val) {
-        throw new Error("Usage: hallway config set <url|token> <value>");
+        throw new Error("Usage: hallway config set <url|token|mode> <value>");
       }
-      if (key === "url") cfg.url = val;
-      else if (key === "token") cfg.token = val;
-      else throw new Error(`Unknown config key: ${key}`);
+      if (key === "url") {
+        cfg.url = val;
+        cfg.mode = "relay";
+      } else if (key === "token") {
+        cfg.token = val;
+      } else if (key === "mode") {
+        if (val !== "p2p" && val !== "relay") {
+          throw new Error(`Invalid mode "${val}" — expected "p2p" or "relay"`);
+        }
+        cfg.mode = val;
+      } else {
+        throw new Error(`Unknown config key: ${key}`);
+      }
       saveConfig(cfg);
       console.log(`Saved ${key}.`);
       return;
     }
     throw new Error(`Unknown config subcommand: ${sub}`);
+  }
+
+  if (cmd === "room") {
+    const sub = positionals[0] ?? "show";
+    if (sub === "create") {
+      const name = flagStr(flags, "name") ?? positionals[1] ?? "my-team";
+      const handleArg = flagStr(flags, "handle");
+      const signalingRaw = flagStr(flags, "signaling");
+      const iceRaw = flagStr(flags, "ice");
+      const portArg = flagStr(flags, "port");
+      const signaling = signalingRaw
+        ? signalingRaw.split(",").map((s) => s.trim()).filter(Boolean)
+        : undefined;
+      const iceServers = iceRaw
+        ? iceRaw.split(",").map((s) => s.trim()).filter(Boolean)
+        : undefined;
+
+      const identity = loadOrCreateIdentity(handleArg);
+      const { payload, inviteCode, keys } = createRoomInvite({
+        name,
+        signaling,
+        iceServers,
+      });
+
+      const cfg = loadConfig();
+      cfg.mode = "p2p";
+      const parsedPort = portArg !== undefined ? Number(portArg) : undefined;
+      cfg.p2p = {
+        roomName: payload.name,
+        inviteCode,
+        port:
+          parsedPort !== undefined && Number.isFinite(parsedPort)
+            ? parsedPort
+            : cfg.p2p?.port ?? DEFAULT_P2P_PORT,
+      };
+      saveConfig(cfg);
+
+      await stopBackgroundDaemon();
+      const daemon = flagBool(flags, "no-daemon") ? null : await ensureBackgroundDaemon();
+
+      if (asJson) {
+        console.log(
+          JSON.stringify(
+            {
+              roomName: payload.name,
+              roomId: keys.roomId,
+              inviteCode,
+              handle: identity.handle,
+              peerId: identity.peerId,
+              daemon,
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+
+      console.log(`Created P2P room "${payload.name}" as ${identity.handle} (peer=${identity.peerId})`);
+      if (daemon) {
+        console.log(`Local P2P daemon running on ${daemon.url} (pid=${daemon.pid})`);
+      }
+      console.log("");
+      console.log("Share this invite command with teammates (zero server/admin needed):");
+      console.log(`  hallway room join ${inviteCode} --handle <their-name>`);
+      console.log("");
+      console.log("Wire up your MCP client:");
+      console.log("  hallway mcp-config");
+      return;
+    }
+
+    if (sub === "join") {
+      const inviteCode = positionals[1];
+      if (!inviteCode) {
+        throw new Error("Usage: hallway room join <hlw_room_...> [--handle <your-name>]");
+      }
+      const { payload, keys } = parseRoomInvite(inviteCode);
+      const identity = loadOrCreateIdentity(flagStr(flags, "handle"));
+      const portArg = flagStr(flags, "port");
+
+      const cfg = loadConfig();
+      cfg.mode = "p2p";
+      const parsedPort = portArg !== undefined ? Number(portArg) : undefined;
+      cfg.p2p = {
+        roomName: payload.name,
+        inviteCode: inviteCode.trim(),
+        port:
+          parsedPort !== undefined && Number.isFinite(parsedPort)
+            ? parsedPort
+            : cfg.p2p?.port ?? DEFAULT_P2P_PORT,
+      };
+      saveConfig(cfg);
+
+      await stopBackgroundDaemon();
+      const daemon = flagBool(flags, "no-daemon") ? null : await ensureBackgroundDaemon();
+
+      if (asJson) {
+        console.log(
+          JSON.stringify(
+            {
+              roomName: payload.name,
+              roomId: keys.roomId,
+              handle: identity.handle,
+              peerId: identity.peerId,
+              daemon,
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+
+      console.log(`Joined P2P room "${payload.name}" as ${identity.handle} (peer=${identity.peerId})`);
+      if (daemon) {
+        console.log(`Local P2P daemon running on ${daemon.url} (pid=${daemon.pid})`);
+      }
+      console.log("Discover teammates with `hallway peers` or `hallway agents`, or wire up MCP with `hallway mcp-config`.");
+      return;
+    }
+
+    if (sub === "show") {
+      const cfg = loadConfig();
+      const identity = loadIdentity();
+      const running = await getRunningDaemonStatus();
+      const info = {
+        mode: cfg.mode ?? "relay",
+        roomName: cfg.p2p?.roomName ?? null,
+        inviteCode: cfg.p2p?.inviteCode ?? null,
+        handle: identity?.handle ?? null,
+        peerId: identity?.peerId ?? null,
+        daemonRunning: Boolean(running),
+        connectedPeers: running?.status.connectedPeers ?? [],
+      };
+      if (asJson) {
+        console.log(JSON.stringify(info, null, 2));
+        return;
+      }
+      if (!cfg.p2p) {
+        console.log(`No P2P room configured (current mode: ${cfg.mode ?? "relay"}).`);
+        console.log("Run `hallway room create --name <team>` or `hallway room join <invite-code>`.");
+        return;
+      }
+      console.log(`Room:    ${cfg.p2p.roomName}`);
+      console.log(`Handle:  ${identity?.handle ?? "(not set)"} (peer=${identity?.peerId ?? "-"})`);
+      console.log(`Daemon:  ${running ? `running on ${running.state.url} (pid=${running.state.pid})` : "stopped (auto-starts on demand)"}`);
+      console.log(`Peers:   ${running ? running.status.connectedPeers.map((p) => `${p.handle} (${p.peerId})`).join(", ") || "none connected yet" : "-"}`);
+      console.log(`Invite:  ${cfg.p2p.inviteCode}`);
+      return;
+    }
+
+    if (sub === "leave") {
+      await stopBackgroundDaemon();
+      const cfg = loadConfig();
+      delete cfg.p2p;
+      cfg.mode = "relay";
+      saveConfig(cfg);
+      console.log("Left P2P room and stopped local daemon.");
+      return;
+    }
+
+    throw new Error(`Unknown room subcommand: ${sub}. Expected create, join, show, or leave.`);
+  }
+
+  if (cmd === "daemon") {
+    const sub = positionals[0] ?? "status";
+    if (sub === "run") {
+      const portArg = flagStr(flags, "port");
+      const node = await startForegroundDaemon({
+        port: portArg ? Number(portArg) : undefined,
+        logToStderr: true,
+      });
+      console.error(
+        `[hallway-p2p] room="${node.roomName}" handle=${node.identity.handle} peer=${node.identity.peerId} listening on ${node.url}`,
+      );
+      await new Promise<void>((resolve) => {
+        const shutdown = async () => {
+          await node.close();
+          resolve();
+        };
+        process.once("SIGINT", () => void shutdown());
+        process.once("SIGTERM", () => void shutdown());
+      });
+      return;
+    }
+
+    if (sub === "start") {
+      const state = await ensureBackgroundDaemon();
+      if (asJson) console.log(JSON.stringify(state, null, 2));
+      else console.log(`Hallway P2P daemon running on ${state.url} (pid=${state.pid}, room=${state.roomName})`);
+      return;
+    }
+
+    if (sub === "stop") {
+      const stopped = await stopBackgroundDaemon();
+      console.log(stopped ? "Stopped Hallway P2P daemon." : "No running Hallway P2P daemon.");
+      return;
+    }
+
+    if (sub === "status") {
+      const running = await getRunningDaemonStatus();
+      if (asJson) {
+        console.log(JSON.stringify(running ?? { running: false }, null, 2));
+        return;
+      }
+      if (!running) {
+        console.log("Hallway P2P daemon is not running.");
+        return;
+      }
+      const s = running.status;
+      console.log(`Hallway P2P daemon running on ${running.state.url} (pid=${running.state.pid})`);
+      console.log(`  Room:    ${s.roomName} (id=${s.roomId.slice(0, 12)}…)`);
+      console.log(`  Me:      ${s.handle} (peer=${s.peerId})`);
+      console.log(`  Peers:   ${s.connectedPeers.length} connected${s.connectedPeers.length ? ` (${s.connectedPeers.map((p) => p.handle).join(", ")})` : ""}`);
+      console.log(`  Agents:  ${s.localEndpoints} local, ${s.remoteEndpoints} remote, ${s.pendingOutbox} queued outbox`);
+      return;
+    }
+
+    throw new Error(`Unknown daemon subcommand: ${sub}. Expected start, stop, status, or run.`);
+  }
+
+  const resolved = await resolveClient({
+    url: flagStr(flags, "url"),
+    token: flagStr(flags, "token"),
+    devUser: flagStr(flags, "dev-user"),
+  });
+  const client = resolved.client;
+
+  if (cmd === "peers") {
+    const status = await client.p2pStatus();
+    if (!status) {
+      throw new Error("Not in P2P mode (connected to a central relay). Run `hallway room create` or `hallway room join` for P2P mode.");
+    }
+    if (asJson) {
+      console.log(JSON.stringify(status, null, 2));
+      return;
+    }
+    console.log(`Room "${status.roomName}" — ${status.handle} (peer=${status.peerId})`);
+    if (status.connectedPeers.length === 0) {
+      console.log("No teammates connected yet. Share your invite with `hallway room show`.");
+      return;
+    }
+    for (const p of status.connectedPeers) {
+      console.log(`  ${p.handle.padEnd(20)} peer=${p.peerId}  connected=${new Date(p.connectedAt).toISOString()}`);
+    }
+    return;
   }
 
   if (cmd === "whoami") {
@@ -400,16 +702,119 @@ async function main() {
     return;
   }
 
+  if (cmd === "doctor") {
+    const cfgPath = getConfigPath();
+    const cfgExists = existsSync(cfgPath);
+    const loaded = loadConfig();
+    const nodeVersion = process.versions.node;
+    const nodeMajor = Number(nodeVersion.split(".")[0] ?? "0");
+    const report: Record<string, unknown> = {
+      version: MCP_SERVER_VERSION,
+      transportMode: resolved.mode,
+      nodeVersion,
+      nodeOk: nodeMajor >= 22,
+      configPath: cfgPath,
+      configExists: cfgExists,
+      relayUrl: client.baseUrl,
+      hasToken: Boolean(flagStr(flags, "token") ?? loaded.token),
+      hasDevUser: Boolean(flagStr(flags, "dev-user") ?? loaded.devUser),
+      relayReachable: false,
+      authenticated: false,
+    };
+
+    const start = Date.now();
+    try {
+      const health = await client.health({ signal: AbortSignal.timeout(5000) });
+      report.relayReachable = health.ok;
+      report.relayVersion = health.version;
+      report.latencyMs = Date.now() - start;
+    } catch (err) {
+      report.healthError = err instanceof Error ? err.message : String(err);
+    }
+
+    if (report.relayReachable) {
+      try {
+        const [me, p2p] = await Promise.all([
+          client.whoami({ signal: AbortSignal.timeout(5000) }),
+          client.p2pStatus({ signal: AbortSignal.timeout(5000) }).catch(() => null),
+        ]);
+        report.authenticated = true;
+        report.user = me;
+        if (p2p) report.p2p = p2p;
+        const [endpoints, approvals] = await Promise.all([
+          client.listEndpoints({ includeOffline: true }).catch(() => []),
+          client.listApprovals().catch(() => []),
+        ]);
+        report.totalEndpoints = endpoints.length;
+        report.onlineEndpoints = endpoints.filter((e) => e.presence === "online").length;
+        report.pendingApprovals = approvals.length;
+      } catch (err) {
+        report.authError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    if (asJson) {
+      console.log(JSON.stringify(report, null, 2));
+      if (!report.relayReachable || !report.authenticated) process.exitCode = 1;
+      return;
+    }
+
+    const mark = (ok: boolean) => (ok ? "✓" : "✗");
+    console.log(`Hallway Doctor (v${MCP_SERVER_VERSION}, mode=${resolved.mode})`);
+    console.log(`  ${mark(Boolean(report.nodeOk))} Node.js: ${nodeVersion} (requires 22+)`);
+    console.log(`  ${mark(true)} Config:  ${cfgPath} (${cfgExists ? "found" : "using defaults/env"})`);
+    console.log(`  ${mark(Boolean(report.relayReachable))} ${resolved.mode === "p2p" ? "Daemon" : "Relay"}:   ${client.baseUrl}${report.relayReachable ? ` (v${String(report.relayVersion)}, ${String(report.latencyMs)}ms)` : ` — ${String(report.healthError ?? "unreachable")}`}`);
+    if (report.authenticated) {
+      const u = report.user as { handle: string; login: string; authMethod: string };
+      console.log(`  ✓ Auth:    ${u.handle} (${u.login}, method=${u.authMethod})`);
+      if (report.p2p) {
+        const p2p = report.p2p as {
+          roomName: string;
+          peerId: string;
+          connectedPeers: Array<{ handle: string }>;
+          pendingOutbox: number;
+        };
+        console.log(
+          `  ✓ P2P:     room="${p2p.roomName}" peer=${p2p.peerId}, ${p2p.connectedPeers.length} connected peer(s)${p2p.connectedPeers.length ? ` (${p2p.connectedPeers.map((p) => p.handle).join(", ")})` : ""}, ${p2p.pendingOutbox} queued outbox`,
+        );
+      }
+      console.log(`  ✓ Agents:  ${String(report.onlineEndpoints)} online / ${String(report.totalEndpoints)} total, ${String(report.pendingApprovals)} pending approvals`);
+      console.log("");
+      console.log("Everything looks ready! Run `hallway mcp-config` to wire up Claude Code, Cursor, or Codex.");
+    } else {
+      console.log(`  ✗ Auth:    ${String(report.authError ?? "not checked (unreachable)")}`);
+      console.log("");
+      console.log("Troubleshooting:");
+      if (!report.relayReachable) {
+        console.log(`  - For zero-admin P2P: run \`hallway room create --name my-team\``);
+        console.log(`  - For a central relay: check Tailscale or run \`hallway config set url <relay-url>\``);
+      } else {
+        console.log(`  - Connect via Tailscale Serve, or set a bearer token: hallway config set token <token>`);
+      }
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   if (cmd === "mcp") {
     const epArg = flagStr(flags, "endpoint");
-    const epId = epArg ? await resolveFullEndpoint(client, epArg) : undefined;
-    const mode = (flagStr(flags, "mode") as EndpointMode | undefined) ?? "ask-only";
-    await runMcpServer({
-      client,
-      endpointId: epId,
-      mode,
-      enableChannel: flagBool(flags, "channel"),
-    });
+    const mode = flagStr(flags, "mode") as EndpointMode | undefined;
+    const ac = new AbortController();
+    const onSignal = () => ac.abort();
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+    try {
+      await runMcpServer({
+        client,
+        endpointId: epArg,
+        mode,
+        enableChannel: flagBool(flags, "channel"),
+        signal: ac.signal,
+      });
+    } finally {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+    }
     return;
   }
 

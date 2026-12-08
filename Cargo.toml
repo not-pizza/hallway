@@ -1,0 +1,36 @@
+[package]
+name = "hallway"
+version = "0.2.0"
+edition = "2024"
+description = "Cross-person coding agent messaging — zero-admin iroh P2P, MCP server with Claude Channels, and optional relay"
+license = "MIT"
+repository = "https://github.com/not-pizza/hallway"
+
+[[bin]]
+name = "hallway"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive", "env"] }
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+iroh = "1.6"
+rand = "0.9"
+reqwest = { version = "0.13", features = ["json", "stream"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tokio-util = "0.7"
+urlencoding = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

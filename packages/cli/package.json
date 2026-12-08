@@ -13,6 +13,7 @@
     "test": "node --test dist/cli.test.js"
   },
   "dependencies": {
+    "@hallway/p2p": "workspace:*",
     "@hallway/protocol": "workspace:*"
   },
   "devDependencies": {

@@ -157,11 +157,11 @@ case ":$PATH:" in
 esac
 
 echo ""
-"$INSTALL_BIN/hallway" whoami || true
+"$INSTALL_BIN/hallway" doctor || true
 echo ""
 echo "Next steps:"
 echo "  Claude Code:  claude mcp add hallway -- $INSTALL_BIN/hallway mcp --channel"
-echo "  Cursor MCP:   command=$INSTALL_BIN/hallway  args=[\\"mcp\\"]"
+echo "  MCP snippets: $INSTALL_BIN/hallway mcp-config"
 echo "  List agents:  $INSTALL_BIN/hallway agents"
 `;
 
@@ -533,7 +533,9 @@ echo "  List agents:  $INSTALL_BIN/hallway agents"
         sseRes.end();
       }
       activeSseResponses.clear();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      const closePromise = new Promise<void>((resolve) => server.close(() => resolve()));
+      server.closeAllConnections?.();
+      await closePromise;
       store.close();
     },
   };

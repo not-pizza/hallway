@@ -7,10 +7,10 @@
     "node": ">=22.5.0"
   },
   "scripts": {
-    "build": "pnpm --filter @hallway/protocol --filter @hallway/relay --filter @hallway/cli build",
-    "bundle:cli": "esbuild packages/cli/dist/cli.js --bundle --platform=node --format=esm --target=node22 --outfile=packages/cli/dist/hallway.mjs",
-    "test": "pnpm --filter @hallway/protocol --filter @hallway/relay --filter @hallway/cli test",
-    "typecheck": "pnpm --filter @hallway/protocol --filter @hallway/relay --filter @hallway/cli typecheck"
+    "build": "pnpm --filter @hallway/protocol --filter @hallway/relay --filter @hallway/p2p --filter @hallway/cli build",
+    "bundle:cli": "esbuild packages/cli/dist/cli.js --bundle --platform=node --format=esm --target=node22 --minify --banner:js=\"import { createRequire as __hallwayCreateRequire } from 'node:module'; const require = __hallwayCreateRequire(import.meta.url);\" --outfile=packages/cli/dist/hallway.mjs",
+    "test": "pnpm --filter @hallway/protocol --filter @hallway/relay --filter @hallway/p2p --filter @hallway/cli test",
+    "typecheck": "pnpm --filter @hallway/protocol --filter @hallway/relay --filter @hallway/p2p --filter @hallway/cli typecheck"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

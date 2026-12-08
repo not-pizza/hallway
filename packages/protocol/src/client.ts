@@ -107,12 +107,34 @@ export class HallwayClient {
     return parsed as T;
   }
 
-  async health(): Promise<{ ok: boolean; version: string }> {
-    return this.request("GET", "/healthz");
+  async health(opts?: { signal?: AbortSignal }): Promise<{ ok: boolean; version: string; mode?: string }> {
+    return this.request("GET", "/healthz", undefined, opts?.signal);
   }
 
-  async whoami(): Promise<UserInfo> {
-    return this.request("GET", "/v1/whoami");
+  async p2pStatus(opts?: { signal?: AbortSignal }): Promise<{
+    mode: "p2p";
+    version: string;
+    roomName: string;
+    roomId: string;
+    handle: string;
+    peerId: string;
+    publicKey: string;
+    url: string;
+    connectedPeers: Array<{ peerId: string; handle: string; publicKey: string; connectedAt: number }>;
+    localEndpoints: number;
+    remoteEndpoints: number;
+    pendingOutbox: number;
+  } | null> {
+    try {
+      return await this.request("GET", "/v1/p2p/status", undefined, opts?.signal);
+    } catch (err) {
+      if (err instanceof HallwayClientError && err.status === 404) return null;
+      throw err;
+    }
+  }
+
+  async whoami(opts?: { signal?: AbortSignal }): Promise<UserInfo> {
+    return this.request("GET", "/v1/whoami", undefined, opts?.signal);
   }
 
   async listEndpoints(opts?: {
@@ -155,12 +177,14 @@ export class HallwayClient {
   async updateEndpoint(
     endpointId: string,
     patch: UpdateEndpointInput,
+    opts?: { signal?: AbortSignal },
   ): Promise<Endpoint> {
     const { owner, slug } = parseEndpointId(endpointId);
     const res = await this.request<{ endpoint: Endpoint }>(
       "PATCH",
       `/v1/endpoints/${encodeURIComponent(owner)}/${encodeURIComponent(slug)}`,
       patch,
+      opts?.signal,
     );
     return res.endpoint;
   }
@@ -184,8 +208,11 @@ export class HallwayClient {
     );
   }
 
-  async sendMessage(input: SendMessageInput): Promise<SendMessageResult> {
-    return this.request("POST", "/v1/messages", input);
+  async sendMessage(
+    input: SendMessageInput,
+    opts?: { signal?: AbortSignal },
+  ): Promise<SendMessageResult> {
+    return this.request("POST", "/v1/messages", input, opts?.signal);
   }
 
   async replyMessage(

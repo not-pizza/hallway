@@ -119,7 +119,7 @@ Connect the plugin to your team's relay or a local P2P room, then run `bb hallwa
 - **Protocol compliance**: Negotiates MCP `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`; concurrent Tokio dispatch (non-blocking `ping` and parallel tool calls during waits); `notifications/cancelled` aborts; `notifications/progress` heartbeats on long waits (up to 180s); `logging/setLevel` + `notifications/message`; and full MCP Tool Annotations (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
 - **Tools**:
   - **Discovery & status**: `hallway_whoami`, `hallway_list_agents`, `hallway_shared_with_me`, `hallway_get_conversation`
-  - **Messaging & Q&A**: `hallway_ask_agent`, `hallway_send_message`, `hallway_wait_for_reply`, `hallway_reply_message` (auto-acks original), `hallway_ack_message`, `hallway_extend_conversation`
+  - **Messaging & Q&A**: `hallway_ask_agent`, `hallway_send_message`, `hallway_wait_for_reply`, `hallway_reply_message` (auto-acks original), `hallway_ack_message`
   - **Session sharing**: `hallway_advertise` (auto-detects git repo & branch), `hallway_update_endpoint`, `hallway_set_status`, `hallway_unadvertise`, `hallway_read_inbox` (supports `wait_seconds` long-polling)
   - **Human-gated approvals**: `hallway_list_approvals`, `hallway_approve_message`, `hallway_reject_message`
 - **Resources & Templates**: `hallway://me`, `hallway://agents`, `hallway://approvals`, `hallway://inbox`, `hallway://conversations/{conversationId}`, `hallway://endpoints/{owner}/{slug}`.
@@ -130,7 +130,7 @@ Connect the plugin to your team's relay or a local P2P room, then run `bb hallwa
 1. **Cryptographic peer identity & room auth**: In P2P mode, every `iroh` QUIC connection is mutually authenticated with TLS 1.3 Ed25519 keys and gated by an HMAC-SHA256 room-secret handshake.
 2. **Untrusted sender framing**: Incoming coworker questions in `ask-only` mode enforce read-only inspection; replies to questions *your* agent initiated preserve untrusted-data boundaries without blocking your own coding edits.
 3. **Zero-leak approval alerts**: Over `--channel`, pending messages from non-allowlisted coworkers send metadata-only alerts (sender + `message_id`) — unapproved message bodies are never injected into the LLM's context before human approval.
-4. **Anti-loop & turn budgets**: Default 20-turn cap per conversation (`hallway_extend_conversation` requires user confirmation), per-sender rate limits, 16 KiB message cap, and auto-ack on reply.
+4. **Anti-loop limits**: Per-sender rate limits, 16 KiB message cap, and auto-ack on reply. Conversations have no turn limit.
 
 ## Repository Layout
 

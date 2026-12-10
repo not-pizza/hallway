@@ -36,7 +36,7 @@ use crate::protocol::{
     AuditEntry, ConnectedPeerInfo, Conversation, ConversationDetail, ConversationState, Endpoint,
     EndpointMode, EndpointPresence, EndpointStatus, InboxResponse, Message, MessageState,
     P2pStatus, SendMessageInput, SendMessageResult, UpdateEndpointInput, UserInfo,
-    WaitReplyResponse, WakeupEvent, DEFAULT_ENDPOINT_TTL_MS, DEFAULT_TURN_BUDGET,
+    WaitReplyResponse, WakeupEvent, DEFAULT_ENDPOINT_TTL_MS,
     MAX_MESSAGE_BYTES, VERSION,
 };
 
@@ -407,7 +407,7 @@ impl P2pCore {
                 target_user TEXT NOT NULL,
                 target_endpoint TEXT NOT NULL,
                 turn_count INTEGER NOT NULL DEFAULT 0,
-                turn_budget INTEGER NOT NULL DEFAULT {DEFAULT_TURN_BUDGET},
+                turn_budget INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'open',
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
@@ -779,42 +779,13 @@ impl P2pCore {
                     message_id: None,
                 });
             }
-            WireMessage::ConversationExtend {
-                conversation_id,
-                new_budget,
-                ..
-            } => {
-                let db = self.db.lock().unwrap();
-                if let Ok((init_u, targ_u, count, budget, state)) = db.query_row(
-                    "SELECT initiator_user, target_user, turn_count, turn_budget, state FROM conversations WHERE id = ?1",
-                    params![&conversation_id],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, String>(4)?,
-                        ))
-                    },
-                ) {
-                    if init_u == peer_handle || targ_u == peer_handle {
-                        let next_budget = budget.max(new_budget);
-                        let next_state = if count < next_budget { "open" } else { state.as_str() };
-                        let _ = db.execute(
-                            "UPDATE conversations SET turn_budget = ?1, state = ?2, updated_at = ?3 WHERE id = ?4",
-                            params![next_budget, next_state, now_ms(), conversation_id],
-                        );
-                    }
-                }
-            }
+            // Sent by older peers that still track a turn budget; there is nothing to extend.
+            WireMessage::ConversationExtend { .. } => {}
             WireMessage::MessageReceipt {
                 ref message_id,
                 ref conversation_id,
                 state,
                 turn_count,
-                turn_budget,
-                conv_state,
                 ..
             } => {
                 let now = now_ms();
@@ -830,10 +801,10 @@ impl P2pCore {
                             params![st.as_str(), now, message_id],
                         );
                     }
-                    if let (Some(tc), Some(tb), Some(cs)) = (turn_count, turn_budget, conv_state) {
+                    if let Some(tc) = turn_count {
                         let _ = db.execute(
-                            "UPDATE conversations SET turn_count = ?1, turn_budget = ?2, state = ?3, updated_at = ?4 WHERE id = ?5",
-                            params![tc, tb, cs.as_str(), now, conversation_id],
+                            "UPDATE conversations SET turn_count = ?1, updated_at = ?2 WHERE id = ?3",
+                            params![tc, now, conversation_id],
                         );
                     }
                 }
@@ -999,30 +970,6 @@ impl P2pCore {
                         );
                         return;
                     }
-                    if msg_state == MessageState::Queued && c.turn_count >= c.turn_budget {
-                        let _ = self.send_to_peer(
-                            peer_id,
-                            WireMessage::MessageReceipt {
-                                message_id,
-                                conversation_id,
-                                state: None,
-                                turn_count: None,
-                                turn_budget: None,
-                                conv_state: None,
-                                target_presence: None,
-                                target_status: None,
-                                error: Some(WireError {
-                                    status: 409,
-                                    code: "budget_exhausted".to_string(),
-                                    message: format!(
-                                        "Conversation {} reached its turn budget ({}/{})",
-                                        c.id, c.turn_count, c.turn_budget
-                                    ),
-                                }),
-                            },
-                        );
-                        return;
-                    }
                 }
 
                 let now = now_ms();
@@ -1037,8 +984,8 @@ impl P2pCore {
                         let _ = tx.execute(
                             "INSERT INTO conversations (
                                 id, initiator_user, initiator_endpoint, target_user, target_endpoint,
-                                turn_count, turn_budget, state, created_at, updated_at
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8, ?8)",
+                                turn_count, state, created_at, updated_at
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?7)",
                             params![
                                 &conversation_id,
                                 peer_handle,
@@ -1046,18 +993,13 @@ impl P2pCore {
                                 &self.identity.handle,
                                 &to_endpoint,
                                 init_turns,
-                                DEFAULT_TURN_BUDGET,
                                 now
                             ],
                         );
                     } else if let Some(ref c) = existing_conv {
                         if msg_state == MessageState::Queued {
                             let next_count = c.turn_count + 1;
-                            let next_state = if next_count >= c.turn_budget {
-                                "budget-exhausted"
-                            } else {
-                                "open"
-                            };
+                            let next_state = "open";
                             let _ = tx.execute(
                                 "UPDATE conversations SET turn_count = ?1, state = ?2, updated_at = ?3 WHERE id = ?4",
                                 params![next_count, next_state, now, &c.id],
@@ -1136,7 +1078,7 @@ impl P2pCore {
                         conversation_id,
                         state: Some(msg_state),
                         turn_count: Some(saved_conv.turn_count),
-                        turn_budget: Some(saved_conv.turn_budget),
+                        turn_budget: None,
                         conv_state: Some(saved_conv.state),
                         target_presence: Some(
                             local_ep
@@ -1286,16 +1228,6 @@ impl P2pCore {
                     format!("Conversation {} is closed", c.id),
                 ));
             }
-            if c.turn_count >= c.turn_budget {
-                return Err(ApiErr::new(
-                    StatusCode::CONFLICT,
-                    "budget_exhausted",
-                    format!(
-                        "Conversation {} reached its turn budget ({}/{})",
-                        c.id, c.turn_count, c.turn_budget
-                    ),
-                ));
-            }
             Some(c)
         } else {
             None
@@ -1328,25 +1260,20 @@ impl P2pCore {
                     let _ = tx.execute(
                         "INSERT INTO conversations (
                             id, initiator_user, initiator_endpoint, target_user, target_endpoint,
-                            turn_count, turn_budget, state, created_at, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, 'open', ?7, ?7)",
+                            turn_count, state, created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, 1, 'open', ?6, ?6)",
                         params![
                             &conv_id,
                             &self.identity.handle,
                             &from_endpoint,
                             &self.identity.handle,
                             &input.to_endpoint,
-                            DEFAULT_TURN_BUDGET,
                             now
                         ],
                     );
                 } else if let Some(ref c) = existing_conv {
                     let next_count = c.turn_count + 1;
-                    let next_state = if next_count >= c.turn_budget {
-                        "budget-exhausted"
-                    } else {
-                        "open"
-                    };
+                    let next_state = "open";
                     let _ = tx.execute(
                         "UPDATE conversations SET turn_count = ?1, state = ?2, updated_at = ?3 WHERE id = ?4",
                         params![next_count, next_state, now, &c.id],
@@ -1434,25 +1361,20 @@ impl P2pCore {
                 let _ = tx.execute(
                     "INSERT INTO conversations (
                         id, initiator_user, initiator_endpoint, target_user, target_endpoint,
-                        turn_count, turn_budget, state, created_at, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, 'open', ?7, ?7)",
+                        turn_count, state, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 1, 'open', ?6, ?6)",
                     params![
                         &conv_id,
                         &self.identity.handle,
                         &from_endpoint,
                         to_owner,
                         &input.to_endpoint,
-                        DEFAULT_TURN_BUDGET,
                         now
                     ],
                 );
             } else if let Some(ref c) = existing_conv {
                 let next_count = c.turn_count + 1;
-                let next_state = if next_count >= c.turn_budget {
-                    "budget-exhausted"
-                } else {
-                    "open"
-                };
+                let next_state = "open";
                 let _ = tx.execute(
                     "UPDATE conversations SET turn_count = ?1, state = ?2, updated_at = ?3 WHERE id = ?4",
                     params![next_count, next_state, now, &c.id],
@@ -2193,10 +2115,6 @@ pub async fn start_p2p_node(opts: P2pNodeOptions) -> Result<RunningP2pNode> {
         .route("/v1/approvals", get(http_list_approvals))
         .route("/v1/conversations/{id}", get(http_get_conversation))
         .route("/v1/conversations/{id}/wait", get(http_wait_conversation))
-        .route(
-            "/v1/conversations/{id}/extend",
-            post(http_extend_conversation),
-        )
         .route("/v1/audit", get(http_list_audit))
         .with_state(core.clone());
 
@@ -2704,11 +2622,7 @@ async fn http_approve_message(
             params![now, &message_id],
         );
         let next_count = conv.turn_count + 1;
-        let next_state = if next_count >= conv.turn_budget {
-            "budget-exhausted"
-        } else {
-            "open"
-        };
+        let next_state = "open";
         let _ = tx.execute(
             "UPDATE conversations SET turn_count = ?1, state = ?2, updated_at = ?3 WHERE id = ?4",
             params![next_count, next_state, now, &conv.id],
@@ -2968,64 +2882,6 @@ async fn http_wait_conversation(
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ExtendBody {
-    #[serde(default = "default_extra_turns")]
-    extra_turns: i64,
-}
-
-fn default_extra_turns() -> i64 {
-    10
-}
-
-async fn http_extend_conversation(
-    State(core): State<Arc<P2pCore>>,
-    headers: HeaderMap,
-    AxumPath(conv_id): AxumPath<String>,
-    body: Option<Json<ExtendBody>>,
-) -> Result<Json<Value>, ApiErr> {
-    check_local_auth(&core, &headers)?;
-    let extra = body.map(|b| b.extra_turns).unwrap_or(10).clamp(1, 100);
-    let (updated, other_user) = {
-        let db = core.db.lock().unwrap();
-        let conv = load_conversation_row(&db, &conv_id).map_err(|_| {
-            ApiErr::new(
-                StatusCode::NOT_FOUND,
-                "conversation_not_found",
-                format!("Conversation {conv_id} not found"),
-            )
-        })?;
-        let new_budget = conv.turn_budget + extra;
-        let next_state = if conv.turn_count < new_budget {
-            "open"
-        } else {
-            conv.state.as_str()
-        };
-        let _ = db.execute(
-            "UPDATE conversations SET turn_budget = ?1, state = ?2, updated_at = ?3 WHERE id = ?4",
-            params![new_budget, next_state, now_ms(), &conv_id],
-        );
-        let other = if conv.initiator_user == core.identity.handle {
-            conv.target_user
-        } else {
-            conv.initiator_user
-        };
-        (load_conversation_row(&db, &conv_id).unwrap(), other)
-    };
-    for pid in core.find_connected_peers_by_handle(&other_user) {
-        let _ = core.send_to_peer(
-            &pid,
-            WireMessage::ConversationExtend {
-                conversation_id: conv_id.clone(),
-                extra_turns: extra,
-                new_budget: updated.turn_budget,
-            },
-        );
-    }
-    Ok(Json(json!({ "conversation": updated })))
-}
-
-#[derive(Deserialize)]
 struct AuditQuery {
     limit: Option<i64>,
 }
@@ -3137,11 +2993,11 @@ pub(crate) fn load_message_by_id(db: &SqlConnection, id: &str) -> rusqlite::Resu
 pub(crate) fn load_conversation_row(db: &SqlConnection, id: &str) -> rusqlite::Result<Conversation> {
     db.query_row(
         "SELECT id, initiator_user, initiator_endpoint, target_user, target_endpoint,
-                turn_count, turn_budget, state, created_at, updated_at
+                turn_count, state, created_at, updated_at
          FROM conversations WHERE id = ?1",
         params![id],
         |r| {
-            let state_str: String = r.get(7)?;
+            let state_str: String = r.get(6)?;
             Ok(Conversation {
                 id: r.get(0)?,
                 initiator_user: r.get(1)?,
@@ -3149,10 +3005,9 @@ pub(crate) fn load_conversation_row(db: &SqlConnection, id: &str) -> rusqlite::R
                 target_user: r.get(3)?,
                 target_endpoint: r.get(4)?,
                 turn_count: r.get(5)?,
-                turn_budget: r.get(6)?,
                 state: ConversationState::parse(&state_str).unwrap_or(ConversationState::Open),
-                created_at: r.get(8)?,
-                updated_at: r.get(9)?,
+                created_at: r.get(7)?,
+                updated_at: r.get(8)?,
             })
         },
     )

@@ -53,8 +53,7 @@ export interface RelayConversation {
   targetUser: string;
   targetEndpoint: string;
   turnCount: number;
-  turnBudget: number;
-  state: "open" | "budget-exhausted" | "closed";
+  state: "open" | "closed";
   createdAt: number;
   updatedAt: number;
 }

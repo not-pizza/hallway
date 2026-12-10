@@ -3,7 +3,6 @@ use serde_json::Value;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
-pub const DEFAULT_TURN_BUDGET: i64 = 20;
 pub const DEFAULT_ENDPOINT_TTL_MS: i64 = 90_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,8 +111,9 @@ impl MessageState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ConversationState {
+    // Older peers may still report "budget-exhausted"; conversations no longer have a turn limit.
+    #[serde(alias = "budget-exhausted")]
     Open,
-    BudgetExhausted,
     Closed,
 }
 
@@ -121,15 +121,13 @@ impl ConversationState {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Open => "open",
-            Self::BudgetExhausted => "budget-exhausted",
             Self::Closed => "closed",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "open" => Some(Self::Open),
-            "budget-exhausted" => Some(Self::BudgetExhausted),
+            "open" | "budget-exhausted" => Some(Self::Open),
             "closed" => Some(Self::Closed),
             _ => None,
         }
@@ -285,7 +283,6 @@ pub struct Conversation {
     pub target_user: String,
     pub target_endpoint: String,
     pub turn_count: i64,
-    pub turn_budget: i64,
     pub state: ConversationState,
     pub created_at: i64,
     pub updated_at: i64,

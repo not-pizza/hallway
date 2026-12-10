@@ -32,7 +32,7 @@ use crate::protocol::{
     AdvertiseEndpointInput, AuditEntry, ConversationDetail, ConversationState, Endpoint,
     EndpointPresence, EndpointStatus, InboxResponse, Message, MessageState, SendMessageInput,
     SendMessageResult, UpdateEndpointInput, UserInfo, WaitReplyResponse, WakeupEvent,
-    DEFAULT_ENDPOINT_TTL_MS, DEFAULT_TURN_BUDGET, MAX_MESSAGE_BYTES, VERSION,
+    DEFAULT_ENDPOINT_TTL_MS, MAX_MESSAGE_BYTES, VERSION,
 };
 
 pub struct RelayOptions {
@@ -166,7 +166,7 @@ impl RelayState {
                 target_user TEXT NOT NULL,
                 target_endpoint TEXT NOT NULL,
                 turn_count INTEGER NOT NULL DEFAULT 0,
-                turn_budget INTEGER NOT NULL DEFAULT {DEFAULT_TURN_BUDGET},
+                turn_budget INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'open',
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
@@ -498,19 +498,6 @@ impl RelayState {
             MessageState::PendingApproval
         };
 
-        if let Some(ref c) = existing_conv {
-            if msg_state == MessageState::Queued && c.turn_count >= c.turn_budget {
-                return Err(RelayErr::new(
-                    StatusCode::CONFLICT,
-                    "budget_exhausted",
-                    format!(
-                        "Conversation {} reached its turn budget ({}/{}). A human must extend it.",
-                        c.id, c.turn_count, c.turn_budget
-                    ),
-                ));
-            }
-        }
-
         let now = now_ms();
         let conv_id = existing_conv
             .as_ref()
@@ -528,8 +515,8 @@ impl RelayState {
                 let _ = tx.execute(
                     "INSERT INTO conversations (
                         id, initiator_user, initiator_endpoint, target_user, target_endpoint,
-                        turn_count, turn_budget, state, created_at, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8, ?8)",
+                        turn_count, state, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?7)",
                     params![
                         &conv_id,
                         from_user,
@@ -537,18 +524,13 @@ impl RelayState {
                         to_user,
                         &input.to_endpoint,
                         init_turns,
-                        DEFAULT_TURN_BUDGET,
                         now
                     ],
                 );
             } else if let Some(ref c) = existing_conv {
                 if msg_state == MessageState::Queued {
                     let next_count = c.turn_count + 1;
-                    let next_state = if next_count >= c.turn_budget {
-                        "budget-exhausted"
-                    } else {
-                        "open"
-                    };
+                    let next_state = "open";
                     let _ = tx.execute(
                         "UPDATE conversations SET turn_count = ?1, state = ?2, updated_at = ?3 WHERE id = ?4",
                         params![next_count, next_state, now, &c.id],
@@ -698,7 +680,6 @@ pub async fn start_relay_server(opts: RelayOptions) -> Result<RunningRelay> {
         .route("/v1/approvals", get(r_list_approvals))
         .route("/v1/conversations/{id}", get(r_get_conversation))
         .route("/v1/conversations/{id}/wait", get(r_wait_conversation))
-        .route("/v1/conversations/{id}/extend", post(r_extend_conversation))
         .route("/v1/audit", get(r_list_audit))
         .with_state(state.clone());
 
@@ -1178,11 +1159,7 @@ async fn r_approve_message(
             params![now, &msg_id],
         );
         let next_count = conv.turn_count + 1;
-        let next_state = if next_count >= conv.turn_budget {
-            "budget-exhausted"
-        } else {
-            "open"
-        };
+        let next_state = "open";
         let _ = tx.execute(
             "UPDATE conversations SET turn_count=?1, state=?2, updated_at=?3 WHERE id=?4",
             params![next_count, next_state, now, &conv.id],
@@ -1431,48 +1408,6 @@ async fn r_wait_conversation(
         }
     }
     Ok(Json(res))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ExtendIn {
-    #[serde(default = "def_ext")]
-    extra_turns: i64,
-}
-fn def_ext() -> i64 {
-    10
-}
-
-async fn r_extend_conversation(
-    State(st): State<Arc<RelayState>>,
-    headers: HeaderMap,
-    AxumPath(conv_id): AxumPath<String>,
-    body: Option<Json<ExtendIn>>,
-) -> Result<Json<Value>, RelayErr> {
-    let user = st.authenticate(&headers)?;
-    let extra = body.map(|b| b.extra_turns).unwrap_or(10).clamp(1, 100);
-    let db = st.db.lock().unwrap();
-    let conv = load_conversation_row(&db, &conv_id).map_err(|_| {
-        RelayErr::new(
-            StatusCode::NOT_FOUND,
-            "conversation_not_found",
-            format!("Conversation {conv_id} not found"),
-        )
-    })?;
-    if conv.initiator_user != user.handle && conv.target_user != user.handle {
-        return Err(RelayErr::new(StatusCode::FORBIDDEN, "forbidden", "Forbidden"));
-    }
-    let new_budget = conv.turn_budget + extra;
-    let next_state = if conv.turn_count < new_budget {
-        "open"
-    } else {
-        conv.state.as_str()
-    };
-    let _ = db.execute(
-        "UPDATE conversations SET turn_budget=?1, state=?2, updated_at=?3 WHERE id=?4",
-        params![new_budget, next_state, now_ms(), &conv_id],
-    );
-    Ok(Json(json!({ "conversation": load_conversation_row(&db, &conv_id).unwrap() })))
 }
 
 #[derive(Deserialize)]

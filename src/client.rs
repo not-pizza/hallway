@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::protocol::{
-    parse_endpoint_id, AdvertiseEndpointInput, AuditEntry, Conversation, ConversationDetail,
+    parse_endpoint_id, AdvertiseEndpointInput, AuditEntry, ConversationDetail,
     Endpoint, EndpointStatus, HealthResponse, InboxResponse, Message, P2pStatus, SendMessageInput,
     SendMessageResult, UpdateEndpointInput, UserInfo, WaitReplyResponse, WakeupEvent,
 };
@@ -430,30 +430,6 @@ impl HallwayClient {
             Some(Duration::from_millis(timeout_ms + 10_000)),
         )
         .await
-    }
-
-    pub async fn extend_conversation(
-        &self,
-        conversation_id: &str,
-        extra_turns: i64,
-    ) -> Result<Conversation, ClientError> {
-        let path = format!(
-            "/v1/conversations/{}/extend",
-            urlencoding::encode(conversation_id)
-        );
-        #[derive(serde::Deserialize)]
-        struct Resp {
-            conversation: Conversation,
-        }
-        let r: Resp = self
-            .request(
-                Method::POST,
-                &path,
-                Some(&json!({ "extraTurns": extra_turns })),
-                None,
-            )
-            .await?;
-        Ok(r.conversation)
     }
 
     pub async fn list_audit(&self, limit: u32) -> Result<Vec<AuditEntry>, ClientError> {

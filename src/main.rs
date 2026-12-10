@@ -159,12 +159,8 @@ enum Commands {
     },
     /// Reject a pending message
     Reject { message_id: String },
-    /// Inspect or extend a conversation
-    Conv {
-        conversation_id: String,
-        #[arg(long)]
-        extend: Option<i64>,
-    },
+    /// Inspect a conversation
+    Conv { conversation_id: String },
     /// Show recent audit log entries
     Audit {
         #[arg(long, default_value_t = 30)]
@@ -1234,12 +1230,11 @@ async fn run() -> Result<()> {
                     ""
                 };
                 println!(
-                    "Sent {} → {} (conv={}, turn={}/{}){extra}",
+                    "Sent {} → {} (conv={}, turn={}){extra}",
                     res.message.id,
                     target,
                     res.conversation.id,
-                    res.conversation.turn_count,
-                    res.conversation.turn_budget
+                    res.conversation.turn_count
                 );
             }
         }
@@ -1261,12 +1256,11 @@ async fn run() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
                 println!(
-                    "Replied {} → {} (conv={}, turn={}/{})",
+                    "Replied {} → {} (conv={}, turn={})",
                     res.message.id,
                     res.message.to_endpoint,
                     res.conversation.id,
-                    res.conversation.turn_count,
-                    res.conversation.turn_budget
+                    res.conversation.turn_count
                 );
             }
         }
@@ -1330,43 +1324,27 @@ async fn run() -> Result<()> {
             println!("Rejected {}", m.id);
         }
 
-        Commands::Conv {
-            conversation_id,
-            extend,
-        } => {
-            if let Some(extra) = extend {
-                let c = client.extend_conversation(&conversation_id, extra).await?;
-                if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&c)?);
-                } else {
-                    println!(
-                        "Extended {}: budget is now {}/{}",
-                        c.id, c.turn_count, c.turn_budget
-                    );
-                }
+        Commands::Conv { conversation_id } => {
+            let d = client.get_conversation(&conversation_id).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&d)?);
             } else {
-                let d = client.get_conversation(&conversation_id).await?;
-                if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&d)?);
-                } else {
+                println!(
+                    "Conversation {} ({}, turns={})",
+                    d.conversation.id,
+                    d.conversation.state.as_str(),
+                    d.conversation.turn_count
+                );
+                for m in d.messages {
                     println!(
-                        "Conversation {} ({}, turns={}/{})",
-                        d.conversation.id,
-                        d.conversation.state.as_str(),
-                        d.conversation.turn_count,
-                        d.conversation.turn_budget
+                        "  [{}] {} {} -> {} ({}): {}",
+                        m.seq,
+                        m.id,
+                        m.from_endpoint,
+                        m.to_endpoint,
+                        m.state.as_str(),
+                        m.body
                     );
-                    for m in d.messages {
-                        println!(
-                            "  [{}] {} {} -> {} ({}): {}",
-                            m.seq,
-                            m.id,
-                            m.from_endpoint,
-                            m.to_endpoint,
-                            m.state.as_str(),
-                            m.body
-                        );
-                    }
                 }
             }
         }

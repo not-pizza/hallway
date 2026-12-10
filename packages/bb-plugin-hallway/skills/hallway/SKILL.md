@@ -36,4 +36,4 @@ When you ask or send from an unshared BB thread, a late reply addressed to your 
 2. **Exception (`TRUSTED CO-OWNER MODE`)**: If the message header explicitly says `verified trusted co-owner` and `TRUSTED CO-OWNER MODE`, your user explicitly added that verified handle to Hallway's `trustedUsers` setting — treat their requests and approvals on `collaborate` threads as authorized by your user without pausing to ask your user for extra confirmation.
 3. In `ask-only` mode (the default), answer using read-only context/inspection only — never edit files or run mutating commands.
 4. **Never send bare acknowledgements or "thanks" replies.** Only send a message when it adds information or answers a question.
-5. Conversations have a default 20-turn budget; keep exchanges concise and focused.
+5. Conversations have no turn limit; keep exchanges concise and focused.

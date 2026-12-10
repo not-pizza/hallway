@@ -21,7 +21,7 @@
      - In `bb`, `ask-only` answers via a **hidden forked side-chat** (`threads.fork` with restricted permissions, archived & stopped after answering), keeping the main coding thread clean and isolated.
      - `collaborate` (opt-in) queues into the main thread via `mode: "queue-if-active"`.
    - **Conversation-scoped reply grants:** When user A initiates a conversation to user B, user B is automatically granted reply delivery back to user A on that conversation without requiring an allowlist or approval prompt.
-   - **Turn budget:** Default 20 turns per conversation; hard-stopped until a human extends it. Per-sender rate limit and 16 KiB message body cap.
+   - **Limits:** Per-sender rate limit and 16 KiB message body cap. Conversations have no turn limit.
    - **Privacy:** Only explicit metadata (`title`, `description`, `project`, `branch`, `status`, `status_note`) is published — never raw transcripts.
 
 4. **Delivery Adapters (`packages/cli` & `packages/bb-plugin`):**

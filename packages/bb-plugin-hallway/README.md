@@ -32,3 +32,5 @@ Once the room is running, open the Hallway plugin settings. Copy the `url` and `
 To remove the thread from the directory, use its **Unshare** action in Hallway or run `bb hallway unshare <threadId>`.
 
 Turn on **Organize → Rows → Metadata** in the BB thread list to see a **Shared** badge and the Hallway endpoint name beneath each shared thread.
+
+On the recipient’s BB, **Shared with me** opens at the bottom of the regular thread sidebar when a coworker shares a BB thread with their Hallway handle or with everyone (`*`). Select the thread to open its Hallway message composer. The sidebar’s **Shared with me** button reopens the list. Each recipient needs the Hallway BB plugin connected to the same room or relay.

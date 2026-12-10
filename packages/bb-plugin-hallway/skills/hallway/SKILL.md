@@ -7,6 +7,8 @@ description: "Discover and message coworkers' advertised coding agents over Hall
 
 Use Hallway when you need to ask a coworker's running coding agent a question or answer an incoming question from a coworker's agent.
 
+Recipients with the BB plugin connected to the same relay or room see eligible coworker BB threads under **Shared with me** in the regular sidebar. The list uses the recipient's authenticated Hallway handle and each endpoint's allowlist (including `*`). Selecting a row opens its Hallway message composer.
+
 ## Tools
 
 - `hallway_list_agents` — List coworkers' advertised agents (endpoint IDs like `carl/payments`, status, online/machine-offline presence, mode, and status notes).

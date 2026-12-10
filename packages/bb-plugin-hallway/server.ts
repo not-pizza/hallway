@@ -7,6 +7,7 @@ import {
   type BbPluginApi,
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { recipientThreads, sharedWithMeContract } from "./shared-with-me.js";
 import {
   RelayHttpClient,
   formatUntrustedInbound,
@@ -136,6 +137,7 @@ const candidateThreadSchema = z.object({
 export type CandidateThread = z.infer<typeof candidateThreadSchema>;
 
 export const rpcContract = defineRpcContract({
+  ...sharedWithMeContract,
   state: {
     input: z.null(),
     output: stateResponseSchema,
@@ -662,6 +664,14 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Register RPC handlers for the BB visual UI (app.tsx)
   bb.rpc.register(rpcContract, {
+    async shared_with_me(_input, ctx) {
+      const [me, endpoints] = await Promise.all([
+        relay.whoami(ctx.experimental_signal),
+        relay.listEndpoints({ includeOffline: true }, ctx.experimental_signal),
+      ]);
+      return { recipient: me.handle, threads: recipientThreads(me.handle, endpoints) };
+    },
+
     async state(_input, ctx) {
       const cfg = await settings.get();
       const sharedRows = listSharedRows();

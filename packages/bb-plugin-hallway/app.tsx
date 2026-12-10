@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ThreadChat,
   definePluginApp,
@@ -7,6 +7,7 @@ import {
   experimental_THREAD_INFO_SECTION_GROUPS,
   experimental_ThreadContextCardRow as ThreadContextCardRow,
   experimental_copyToClipboard as copyToClipboard,
+  experimental_useRpcQuery as useRpcQuery,
   useBbNavigate,
   useRealtime,
   useRealtimeConnectionState,
@@ -18,6 +19,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import "./shared-thread.css";
+import { sharedWithMeContract } from "./shared-with-me.js";
 import type {
   CandidateThread,
   ForkRecordView,
@@ -1486,7 +1488,7 @@ function HallwayDashboard({ subPath }: PluginNavPanelProps) {
         </div>
       ) : route.kind === "peer" ? (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <PeerView endpointId={route.endpointId} state={state} onRefresh={refresh} />
+          <PeerView key={route.endpointId} endpointId={route.endpointId} state={state} onRefresh={refresh} />
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
@@ -1601,7 +1603,79 @@ function RowSharedBadge({
   );
 }
 
+function useRecipientThreads() {
+  return useRpcQuery({ contract: sharedWithMeContract, method: "shared_with_me", input: null });
+}
+
+function WatchRecipientThreads({ open }: { open: () => void }) {
+  const { data, error, refetch } = useRecipientThreads();
+  const previous = useRef(new Set<string>());
+  useRealtime(HALLWAY_CHANGED, () => { void refetch(); });
+  useEffect(() => {
+    const timer = setInterval(() => { void refetch(); }, 30_000);
+    return () => clearInterval(timer);
+  }, [refetch]);
+  useEffect(() => {
+    if (!data || error) return;
+    const current = new Set(data.threads.map((thread) => JSON.stringify([data.recipient, thread.id])));
+    if ([...current].some((id) => !previous.current.has(id))) open();
+    previous.current = current;
+  }, [data, error, open]);
+  return null;
+}
+
+function SharedWithMe({ dismiss }: { dismiss: () => void }) {
+  const navigate = useBbNavigate();
+  const { data, error } = useRecipientThreads();
+  return (
+    <section aria-label="Shared with me" className="px-2 py-1.5 text-xs">
+      <h2 className="mb-1 px-2 font-semibold text-muted-foreground">Shared with me</h2>
+      {error ? (
+        <p className="px-2 text-muted-foreground">Couldn’t reach Hallway.</p>
+      ) : !data ? (
+        <p className="px-2 text-muted-foreground">Loading shared threads…</p>
+      ) : data.threads.length === 0 ? (
+        <p className="px-2 text-muted-foreground">No threads shared with you.</p>
+      ) : (
+        <ul className="max-h-56 space-y-0.5 overflow-y-auto">
+          {data.threads.map((thread) => (
+            <li key={thread.id}>
+              <button
+                type="button"
+                title={thread.id}
+                className="w-full rounded-md px-2 py-1.5 text-left hover:bg-accent focus-visible:bg-accent"
+                onClick={() => {
+                  navigate.toPluginPanel("hallway", { subPath: `peer/${thread.id}` });
+                  dismiss();
+                }}
+              >
+                <span className="block truncate font-medium">{thread.title}</span>
+                <span className="flex items-center gap-1.5 text-muted-foreground">
+                  <span className="hallway-shared-badge">Shared</span>
+                  <span className="truncate">{thread.id}</span>
+                  {thread.presence === "machine-offline" && <span>Offline</span>}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 export default definePluginApp((app) => {
+  const sharedWithMe = app.experimental_sidebarFooter.register({
+    id: "shared-with-me",
+    label: "Shared with me",
+    icon: "hallway/hallway",
+    kind: "disclosure",
+    component: SharedWithMe,
+  });
+  app.slots.experimental_appOverlay({
+    id: "watch-recipient-threads",
+    component: () => <WatchRecipientThreads open={sharedWithMe.open} />,
+  });
   app.slots.navPanel({
     id: "hallway",
     title: "Hallway",

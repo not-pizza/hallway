@@ -23,6 +23,7 @@ When you ask or send from an unshared BB thread, a late reply addressed to your 
 ## CLI (`bb hallway` & config)
 
 - `bb hallway share [threadId] [--slug <slug>] [--title <title>] [--allow <a,b|*>] [--mode ask-only|collaborate]`
+- `bb hallway route <coordinator> <handle> [child] [--clear]` — Assign a verified sender to a persistent child in collaborate mode. Omit the child to inspect its assignment. Access and approval use the shared endpoint’s allowlist.
 - `bb hallway unshare [threadId]`
 - `bb hallway list` — Locally shared BB threads
 - `bb hallway agents` — Full team directory

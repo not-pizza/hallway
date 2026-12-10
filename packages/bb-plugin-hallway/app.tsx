@@ -1025,7 +1025,7 @@ function SharedThreadWorkspace({
                     : "text-muted-foreground hover:text-foreground"
                 }`}
               >
-                Collaborate (Main)
+                Collaborate
               </button>
             </div>
 
@@ -1047,6 +1047,18 @@ function SharedThreadWorkspace({
             </button>
           </div>
         </div>
+
+        {shared.mode === "collaborate" && shared.collaborators?.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="text-muted-foreground">Collaborator threads</span>
+            {shared.collaborators.map(({ handle, threadId }) => (
+              <button key={handle} type="button" onClick={() => navigate.toThread(threadId)}
+                className="inline-flex items-center gap-1 rounded border border-border px-2 py-1 hover:bg-muted">
+                {handle} <BbIcon name="ExternalLink" className="h-3 w-3" />
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Allowlist chips + status note */}
         <div className="flex flex-wrap items-center gap-2 text-xs">

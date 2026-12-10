@@ -84,6 +84,7 @@ const sharedThreadViewSchema = z.object({
   projectName: z.string().nullable(),
   relayPresence: presenceSchema.nullable(),
   relayStatus: statusSchema.nullable(),
+  collaborators: z.array(z.object({ handle: z.string(), threadId: z.string() })),
   forkCount: z.number(),
   runningForkCount: z.number(),
   createdAt: z.number(),
@@ -294,7 +295,7 @@ export default async function plugin(bb: BbPluginApi) {
       options: ["ask-only", "collaborate"],
       experimental_optionLabels: {
         "ask-only": "Ask-only (isolated forked side-chat)",
-        collaborate: "Collaborate (queue into main thread)",
+        collaborate: "Collaborate (assigned child or main thread)",
       },
       default: "ask-only",
     },
@@ -337,6 +338,14 @@ export default async function plugin(bb: BbPluginApi) {
     `ALTER TABLE handled_messages ADD COLUMN status TEXT NOT NULL DEFAULT 'replied'`,
     `ALTER TABLE handled_messages ADD COLUMN error_text TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE handled_messages ADD COLUMN completed_at INTEGER`,
+    `CREATE TABLE collaborator_threads (
+      parent_id TEXT NOT NULL,
+      handle TEXT NOT NULL,
+      child_id TEXT NOT NULL UNIQUE,
+      PRIMARY KEY (parent_id, handle)
+    )`,
+    `CREATE TRIGGER unshare_collaborator_threads AFTER DELETE ON shared_threads
+     BEGIN DELETE FROM collaborator_threads WHERE parent_id = OLD.thread_id; END`,
   ]);
   db.exec(`CREATE TABLE IF NOT EXISTS pending_replies (
     message_id TEXT PRIMARY KEY,
@@ -375,6 +384,12 @@ export default async function plugin(bb: BbPluginApi) {
     return db
       .prepare(`SELECT * FROM shared_threads WHERE endpoint_id = ?`)
       .get(endpointId) as SharedThreadRow | undefined;
+  }
+
+  function collaboratorThreads(parentId: string): { handle: string; threadId: string }[] {
+    return db.prepare(
+      `SELECT handle, child_id AS threadId FROM collaborator_threads WHERE parent_id = ? ORDER BY handle`,
+    ).all(parentId) as { handle: string; threadId: string }[];
   }
 
   function listHandledRows(limit = 100): HandledMessageRow[] {
@@ -605,24 +620,27 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function deliverInboundMessage(shared: SharedThreadRow, msg: RelayMessage): Promise<void> {
     const existing = db
-      .prepare(`SELECT message_id FROM handled_messages WHERE message_id = ?`)
-      .get(msg.id);
-    if (existing) {
-      await relay.ackMessage(msg.id).catch(() => {});
-      updateCursor(shared.thread_id, msg.seq);
+      .prepare(`SELECT status, fork_thread_id FROM handled_messages WHERE message_id = ?`)
+      .get(msg.id) as Pick<HandledMessageRow, "status" | "fork_thread_id"> | undefined;
+    if (existing && existing.status !== "dispatching") {
+      await relay.ackMessage(msg.id);
       return;
     }
 
-    const initialStatus = shared.mode === "ask-only" ? "running" : "queued";
+    const initialStatus = shared.mode === "ask-only" ? "running" : "dispatching";
+    const childId = existing ? existing.fork_thread_id : shared.mode === "collaborate"
+      ? collaboratorThreads(shared.thread_id).find((c) => c.handle === msg.fromUser)?.threadId ?? null
+      : null;
     db.prepare(
       `INSERT OR IGNORE INTO handled_messages (
          message_id, thread_id, fork_thread_id, replied, created_at,
          from_user, from_endpoint, conversation_id, body_preview,
          reply_preview, delivery_mode, status, error_text, completed_at
-       ) VALUES (?, ?, NULL, 0, ?, ?, ?, ?, ?, '', ?, ?, '', NULL)`,
+       ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, '', ?, ?, '', NULL)`,
     ).run(
       msg.id,
       shared.thread_id,
+      childId,
       msg.createdAt || Date.now(),
       msg.fromUser,
       msg.fromEndpoint,
@@ -694,7 +712,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
     } else {
-      // Opt-in collaborate mode: queue directly into main thread without interrupting active turn.
+      const destination = childId ?? shared.thread_id;
       const { trustedUsers } = await settings.get();
       const trustedSet = new Set(
         trustedUsers
@@ -705,19 +723,20 @@ export default async function plugin(bb: BbPluginApi) {
       const isTrustedCoOwner =
         typeof msg.fromUser === "string" && trustedSet.has(msg.fromUser.toLowerCase());
       const prompt = formatUntrustedInbound(msg, "collaborate", false, isTrustedCoOwner);
-      await bb.sdk.threads.send({
-        threadId: shared.thread_id,
-        mode: "queue-if-active",
-        input: [{ type: "text", text: prompt, mentions: [] }],
-      });
+      if (!existing || !await alreadyDelivered(destination, prompt)) {
+        await bb.sdk.threads.send({
+          threadId: destination,
+          mode: "queue-if-active",
+          input: [{ type: "text", text: prompt, mentions: [] }],
+        });
+      }
       db.prepare(
-        `UPDATE handled_messages SET status = 'queued', completed_at = ? WHERE message_id = ?`,
+        `UPDATE handled_messages SET status = 'queued', completed_at = ? WHERE message_id = ? AND replied = 0`,
       ).run(Date.now(), msg.id);
       notifyUi("message-queued-collaborate");
     }
 
-    await relay.ackMessage(msg.id).catch(() => {});
-    updateCursor(shared.thread_id, msg.seq);
+    await relay.ackMessage(msg.id);
   }
 
   let draining = false;
@@ -737,9 +756,19 @@ export default async function plugin(bb: BbPluginApi) {
           if (signal?.aborted) break;
           try {
             const inbox = await relay.getInbox(row.endpoint_id, row.cursor, signal);
+            let contiguous = true;
+            const blockedSenders = new Set<string>();
             for (const msg of inbox.messages) {
               if (signal?.aborted) break;
-              await deliverInboundMessage(row, msg);
+              if (blockedSenders.has(msg.fromUser)) continue;
+              try {
+                await deliverInboundMessage(row, msg);
+                if (contiguous) updateCursor(row.thread_id, msg.seq);
+              } catch (error) {
+                contiguous = false;
+                blockedSenders.add(msg.fromUser);
+                bb.log.warn(`Delivery pending for ${msg.id} on ${row.endpoint_id}: ${String(error)}`);
+              }
             }
           } catch (err) {
             if (!signal?.aborted) {
@@ -884,6 +913,7 @@ export default async function plugin(bb: BbPluginApi) {
           projectName: projId ? (projectNames.get(projId) ?? null) : null,
           relayPresence: remote?.presence ?? null,
           relayStatus: remote?.status ?? null,
+          collaborators: collaboratorThreads(r.thread_id),
           forkCount: threadForks.length,
           runningForkCount: threadForks.filter((f) => f.status === "running").length,
           createdAt: r.created_at,
@@ -1370,7 +1400,7 @@ export default async function plugin(bb: BbPluginApi) {
             mode: {
               type: "enum",
               values: ["ask-only", "collaborate"],
-              description: "Incoming delivery mode: ask-only (forked side-chat) or collaborate (main thread)",
+              description: "Incoming delivery mode: ask-only (forked side-chat) or collaborate (assigned child or main thread)",
             },
             note: { type: "string", description: "Short public status note" },
             json: { type: "boolean", description: "Emit JSON" },
@@ -1409,6 +1439,35 @@ export default async function plugin(bb: BbPluginApi) {
                 ? JSON.stringify(res.endpoint, null, 2)
                 : `Shared ${res.threadId} as ${res.endpointId} (mode=${res.endpoint?.mode}, allow=[${res.endpoint?.allowlist.join(", ")}])`,
             };
+          },
+        }),
+
+        route: cliCommand({
+          summary: "Assign a collaborator's incoming tasks to a persistent BB child thread",
+          positionals: [
+            { name: "parent", description: "Shared coordinator thread ID", required: true },
+            { name: "handle", description: "Verified Hallway sender handle", required: true },
+            { name: "child", description: "Destination child thread ID", required: false },
+          ],
+          options: { clear: { type: "boolean", description: "Remove this collaborator's assignment" } },
+          async run(input, ctx) {
+            const { parent, child } = input.positionals;
+            const handle = input.positionals.handle.trim().toLowerCase();
+            if (!handle || handle === "*") throw new Error("Specify one Hallway handle.");
+            if (child && input.options.clear) throw new Error("Choose a child or --clear.");
+            if (child) {
+              const t = await bb.sdk.threads.get({ threadId: child, signal: ctx.signal });
+              if (t.archivedAt || t.deletedAt || (t.parentThreadId !== parent && t.sourceThreadId !== parent)) {
+                throw new Error("Choose a live child or fork of this coordinator.");
+              }
+              db.prepare(`INSERT INTO collaborator_threads (parent_id, handle, child_id) VALUES (?, ?, ?)
+                ON CONFLICT(parent_id, handle) DO UPDATE SET child_id = excluded.child_id`).run(parent, handle, child);
+            } else if (input.options.clear) {
+              db.prepare(`DELETE FROM collaborator_threads WHERE parent_id = ? AND handle = ?`).run(parent, handle);
+            }
+            const assigned = collaboratorThreads(parent).find((c) => c.handle === handle);
+            if (child || input.options.clear) notifyUi("collaborator-route");
+            return { exitCode: 0, stdout: `${handle} → ${assigned?.threadId ?? parent}` };
           },
         }),
 

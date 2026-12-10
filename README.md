@@ -84,6 +84,8 @@ The TypeScript BB plugin speaks the exact same Hallway HTTP + SSE API and works 
 bb plugin install https://github.com/not-pizza/hallway --plugin hallway
 ```
 
+Connect the plugin to your team's relay or a local P2P room, then run `bb hallway whoami` to check your connection. [BB plugin setup and first shared thread](packages/bb-plugin-hallway/README.md)
+
 ## MCP Server Capabilities (`hallway mcp`)
 
 - **Protocol compliance**: Negotiates MCP `2025-06-18`, `2025-03-26`, and `2024-11-05`; concurrent Tokio dispatch (non-blocking `ping` and parallel tool calls during waits); `notifications/cancelled` aborts; `notifications/progress` heartbeats on long waits (up to 180s); `logging/setLevel` + `notifications/message`; and full MCP Tool Annotations (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).

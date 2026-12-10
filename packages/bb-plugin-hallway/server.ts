@@ -27,7 +27,7 @@ const userInfoSchema = z.object({
   handle: z.string(),
   login: z.string(),
   displayName: z.string(),
-  authMethod: z.enum(["tailscale", "bearer", "dev"]),
+  authMethod: z.enum(["tailscale", "bearer", "dev", "p2p"]),
 });
 
 const relayEndpointSchema = z.object({
@@ -273,7 +273,7 @@ export default async function plugin(bb: BbPluginApi) {
     relayUrl: {
       type: "string",
       label: "Hallway Relay URL",
-      default: "https://vanilla.tail1fe69a.ts.net:8844",
+      default: "http://127.0.0.1:8844",
     },
     token: {
       type: "string",
@@ -294,6 +294,11 @@ export default async function plugin(bb: BbPluginApi) {
         collaborate: "Collaborate (queue into main thread)",
       },
       default: "ask-only",
+    },
+    trustedUsers: {
+      type: "string",
+      label: "Trusted co-owner handles (comma-separated, no wildcards) — in collaborate mode, their requests & approvals act with your permissions",
+      default: "",
     },
   });
 
@@ -595,7 +600,16 @@ export default async function plugin(bb: BbPluginApi) {
       }
     } else {
       // Opt-in collaborate mode: queue directly into main thread without interrupting active turn.
-      const prompt = formatUntrustedInbound(msg, "collaborate", false);
+      const { trustedUsers } = await settings.get();
+      const trustedSet = new Set(
+        trustedUsers
+          .split(/[\s,]+/)
+          .map((s) => s.trim().toLowerCase())
+          .filter((s) => s.length > 0 && s !== "*"),
+      );
+      const isTrustedCoOwner =
+        typeof msg.fromUser === "string" && trustedSet.has(msg.fromUser.toLowerCase());
+      const prompt = formatUntrustedInbound(msg, "collaborate", false, isTrustedCoOwner);
       await bb.sdk.threads.send({
         threadId: shared.thread_id,
         mode: "queue-if-active",

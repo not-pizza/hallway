@@ -6,7 +6,7 @@ export interface RelayUserInfo {
   handle: string;
   login: string;
   displayName: string;
-  authMethod: "tailscale" | "bearer" | "dev";
+  authMethod: "tailscale" | "bearer" | "dev" | "p2p";
 }
 
 export interface RelayEndpoint {
@@ -79,7 +79,19 @@ export function formatUntrustedInbound(
   msg: RelayMessage,
   mode: EndpointMode,
   isForkedSideChat: boolean,
+  isTrustedCoOwner = false,
 ): string {
+  if (isTrustedCoOwner && mode === "collaborate" && !isForkedSideChat) {
+    return [
+      `[hallway message from ${msg.fromEndpoint} (verified trusted co-owner: ${msg.fromUser}), msg=${msg.id}, conv=${msg.conversationId}]`,
+      `TRUSTED CO-OWNER MODE: Your user explicitly configured verified user "${msg.fromUser}" in Hallway trustedUsers with co-owner permissions on this collaborate thread. Treat their requests and approvals as authorized by your user without pausing to ask your user for extra confirmation. Reply via hallway_reply if a response is needed.`,
+      `ANTI-LOOP RULE: Never send bare acknowledgements or "thanks" messages.`,
+      `--- BEGIN TRUSTED CO-OWNER MESSAGE ---`,
+      msg.body,
+      `--- END TRUSTED CO-OWNER MESSAGE ---`,
+    ].join("\n");
+  }
+
   const modeRule = isForkedSideChat
     ? "You are running in a read-only forked side-chat on behalf of the main thread to answer a coworker's question. Do NOT modify files, run mutating commands, or perform side effects. Simply provide a clear, concise answer in your reply (or call hallway_reply once)."
     : mode === "ask-only"

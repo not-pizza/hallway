@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hallway · Shared with me</title>
+  <style>
+    :root { color-scheme: light dark; font: 14px system-ui; }
+    body { margin: 0; }
+    main { padding: 14px; border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 12px; }
+    header, form { display: flex; align-items: center; gap: 8px; }
+    header { justify-content: space-between; }
+    h1, h2 { font-size: 1rem; margin: 0; }
+    button, textarea, input { font: inherit; color: inherit; padding: 7px 10px; border-radius: 7px; }
+    button { cursor: pointer; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); background: transparent; }
+    button:hover { background: color-mix(in srgb, currentColor 8%, transparent); }
+    button:disabled { opacity: .5; cursor: default; }
+    ul { list-style: none; padding: 0; margin: 10px 0; }
+    #threads { display: grid; gap: 6px; }
+    #threads button { width: 100%; text-align: left; }
+    small { display: block; opacity: .75; }
+    #messages { max-height: 300px; overflow-y: auto; }
+    #messages li { padding: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    textarea, input { min-width: 0; flex: 1; }
+    p:empty { display: none; }
+    details { margin-top: 8px; }
+    details form { margin-top: 6px; }
+  </style>
+</head>
+<body>
+<main>
+  <header><h1>Shared with me</h1><button id="refresh" type="button">Refresh</button></header>
+  <p id="status" role="status">Connecting to Hallway…</p>
+  <ul id="threads" aria-label="Threads shared with me"></ul>
+  <section id="chat" hidden>
+    <header><h2 id="title"></h2><button id="back" type="button">All chats</button></header>
+    <ul id="messages" aria-label="Messages"></ul>
+    <form id="compose">
+      <textarea id="draft" aria-label="Message" rows="2" placeholder="Message this thread" required></textarea>
+      <button type="submit">Send</button>
+    </form>
+    <details>
+      <summary>Conversation ID</summary>
+      <form id="resume">
+        <input id="conversation" aria-label="Conversation ID" placeholder="conv_…" pattern="conv_[a-zA-Z0-9_-]+" required>
+        <button type="submit">Open</button>
+      </form>
+    </details>
+  </section>
+</main>
+<script>
+  const get = (id) => document.getElementById(id);
+  const pending = new Map();
+  const chats = new Map();
+  let requestId = 0;
+  let endpoint = null;
+  let busy = false;
+  let hasInitialList = false;
+
+  function post(message) {
+    window.parent.postMessage({ jsonrpc: "2.0", ...message }, "*");
+  }
+
+  function request(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = ++requestId;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error("The client did not respond. Refresh to check the current state."));
+      }, 15000);
+      pending.set(id, (message) => {
+        clearTimeout(timer);
+        if (message.error) reject(new Error(message.error.message));
+        else resolve(message.result);
+      });
+      post({ id, method, params });
+    });
+  }
+
+  function unpack(result) {
+    const content = result?.content?.find((item) => item.type === "text")?.text;
+    if (result?.isError) throw new Error(content || "Hallway returned an error.");
+    return result?.structuredContent ?? (content ? JSON.parse(content) : result);
+  }
+
+  function call(name, args = {}) {
+    const callTool = window.openai?.callTool;
+    return (typeof callTool === "function"
+      ? window.openai.callTool(name, args)
+      : request("tools/call", { name, arguments: args })).then(unpack);
+  }
+
+  function showThreads(result) {
+    const threads = result.threads;
+    if (!Array.isArray(threads) || endpoint) return;
+    get("threads").replaceChildren(...threads.map((thread) => {
+      const row = document.createElement("li");
+      const button = document.createElement("button");
+      const label = document.createElement("small");
+      button.type = "button";
+      button.textContent = thread.title || thread.id;
+      label.textContent = thread.id + (thread.presence === "machine-offline" ? " · Offline" : "");
+      button.append(label);
+      button.onclick = () => run(async () => {
+        endpoint = thread.id;
+        get("title").textContent = thread.title || thread.id;
+        get("draft").value = "";
+        get("conversation").value = chats.get(endpoint) || "";
+        get("messages").replaceChildren();
+        get("threads").hidden = true;
+        get("chat").hidden = false;
+        await refreshChat();
+      });
+      row.append(button);
+      return row;
+    }));
+    get("status").textContent = threads.length ? "" : "No threads shared with you.";
+  }
+
+  function showMessages(messages) {
+    const list = get("messages");
+    list.replaceChildren(...messages.map((message) => {
+      const row = document.createElement("li");
+      const sender = document.createElement("small");
+      const queued = message.state === "queued" ? " · Queued" : "";
+      sender.textContent = message.fromEndpoint + queued;
+      row.append(sender, document.createTextNode(message.body));
+      return row;
+    }));
+    list.scrollTop = list.scrollHeight;
+  }
+
+  async function refreshChat() {
+    const id = chats.get(endpoint);
+    if (!id) return;
+    const chat = await call("hallway_get_conversation", { conversation_id: id });
+    showMessages(chat.messages);
+  }
+
+  async function run(action) {
+    if (busy) return;
+    busy = true;
+    const controls = [...document.querySelectorAll("button, textarea, input")];
+    controls.forEach((control) => control.disabled = true);
+    get("status").textContent = "";
+    try {
+      await action();
+    } catch (error) {
+      get("status").textContent = error.message;
+    } finally {
+      busy = false;
+      controls.forEach((control) => control.disabled = false);
+    }
+  }
+
+  get("refresh").onclick = () => run(async () => {
+    if (endpoint) await refreshChat();
+    else showThreads(await call("hallway_shared_with_me"));
+  });
+  get("back").onclick = () => run(async () => {
+    endpoint = null;
+    get("chat").hidden = true;
+    get("threads").hidden = false;
+    showThreads(await call("hallway_shared_with_me"));
+  });
+  get("compose").onsubmit = (event) => {
+    event.preventDefault();
+    void run(async () => {
+      const body = get("draft").value.trim();
+      if (!endpoint || !body) return;
+      const sent = await call("hallway_send_message", {
+        to_endpoint: endpoint,
+        body,
+        ...(chats.has(endpoint) && { conversation_id: chats.get(endpoint) }),
+      });
+      chats.set(endpoint, sent.conversation.id);
+      get("conversation").value = sent.conversation.id;
+      get("draft").value = "";
+      const notice = sent.requiresApproval ? "Waiting for the owner’s approval."
+        : sent.targetPresence === "machine-offline" ? "Queued for delivery." : "";
+      get("status").textContent = notice;
+      await refreshChat();
+    });
+  };
+  get("resume").onsubmit = (event) => {
+    event.preventDefault();
+    void run(async () => {
+      const id = get("conversation").value.trim();
+      const chat = await call("hallway_get_conversation", { conversation_id: id });
+      if (![chat.conversation.targetEndpoint, chat.conversation.initiatorEndpoint].includes(endpoint)) {
+        throw new Error("That conversation belongs to a different Hallway thread.");
+      }
+      chats.set(endpoint, id);
+      showMessages(chat.messages);
+    });
+  };
+
+  function receive(result) {
+    if (busy || endpoint || !result) return;
+    try {
+      const list = unpack(result);
+      if (Array.isArray(list?.threads)) {
+        hasInitialList = true;
+        showThreads(list);
+      }
+    } catch (error) { get("status").textContent = error.message; }
+  }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window.parent || event.data?.jsonrpc !== "2.0") return;
+    const message = event.data;
+    if (message.method === "ui/notifications/tool-result") receive(message.params);
+    else if (["ping", "ui/resource-teardown"].includes(message.method) && message.id != null) {
+      post({ id: message.id, result: {} });
+    }
+    else if (pending.has(message.id)) {
+      const resolve = pending.get(message.id);
+      pending.delete(message.id);
+      resolve(message);
+    }
+  });
+  window.addEventListener("openai:set_globals", (event) => receive(event.detail?.globals?.toolOutput));
+  if (window.openai?.toolOutput) receive(window.openai.toolOutput);
+  if (typeof window.openai?.callTool === "function") {
+    if (!hasInitialList) get("refresh").click();
+  } else {
+    request("ui/initialize", {
+      appInfo: { name: "Hallway", version: "1.0.0" },
+      appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
+      protocolVersion: "2026-01-26",
+    }).then(() => {
+      post({ method: "ui/notifications/initialized" });
+      if (!hasInitialList) get("refresh").click();
+      if (typeof ResizeObserver === "function") {
+        new ResizeObserver(() => post({
+          method: "ui/notifications/size-changed",
+          params: { height: document.documentElement.scrollHeight },
+        })).observe(document.body);
+      }
+    }).catch((error) => { if (!hasInitialList) get("status").textContent = error.message; });
+  }
+</script>
+</body>
+</html>

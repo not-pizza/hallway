@@ -57,6 +57,34 @@ hallway doctor
 
 ## Wiring Up MCP Clients
 
+### Shared with me in Codex and Claude Code
+
+Install the Hallway binary from this checkout with `cargo install --path .` and make sure `hallway` is on the client’s PATH. Run `hallway doctor` to confirm your room or relay connection. Each share appears for coworkers whose authenticated handle is on its allowlist, including shares open to everyone (`*`).
+
+From the repository root, install the client plugin for the client you use.
+
+**Codex**
+
+```bash
+codex plugin marketplace add .
+codex plugin add hallway@hallway
+```
+
+In a new Codex chat, ask “Show me the Hallway chats shared with me.” On clients that support MCP Apps, pick a thread in the interactive Hallway view, write a message, and use **Refresh** to read replies. On clients that support MCP sidebar extensions, Hallway also declares a sidebar entry. The bundled skill lists the same shares in text clients such as the Codex CLI.
+
+**Claude Code**
+
+```bash
+claude plugin marketplace add .
+claude plugin install hallway@hallway
+```
+
+In a new Claude Code session, run `/hallway` to open the pane, choose a thread, and send a message. Use **Refresh** to load replies. The pane requires a version of Claude Code with mods enabled.
+
+Both views display the Hallway conversation ID after you send. Open a conversation ID in the same shared thread to resume that chat. `hallway agents --shared-with-me` lists shared threads directly in the terminal.
+
+### Standalone MCP setup
+
 Run `hallway mcp-config` to print ready-to-paste snippets for every supported client:
 
 ```bash
@@ -88,9 +116,9 @@ Connect the plugin to your team's relay or a local P2P room, then run `bb hallwa
 
 ## MCP Server Capabilities (`hallway mcp`)
 
-- **Protocol compliance**: Negotiates MCP `2025-06-18`, `2025-03-26`, and `2024-11-05`; concurrent Tokio dispatch (non-blocking `ping` and parallel tool calls during waits); `notifications/cancelled` aborts; `notifications/progress` heartbeats on long waits (up to 180s); `logging/setLevel` + `notifications/message`; and full MCP Tool Annotations (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
-- **Tools (17)**:
-  - **Discovery & status**: `hallway_whoami`, `hallway_list_agents`, `hallway_get_conversation`
+- **Protocol compliance**: Negotiates MCP `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`; concurrent Tokio dispatch (non-blocking `ping` and parallel tool calls during waits); `notifications/cancelled` aborts; `notifications/progress` heartbeats on long waits (up to 180s); `logging/setLevel` + `notifications/message`; and full MCP Tool Annotations (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
+- **Tools**:
+  - **Discovery & status**: `hallway_whoami`, `hallway_list_agents`, `hallway_shared_with_me`, `hallway_get_conversation`
   - **Messaging & Q&A**: `hallway_ask_agent`, `hallway_send_message`, `hallway_wait_for_reply`, `hallway_reply_message` (auto-acks original), `hallway_ack_message`, `hallway_extend_conversation`
   - **Session sharing**: `hallway_advertise` (auto-detects git repo & branch), `hallway_update_endpoint`, `hallway_set_status`, `hallway_unadvertise`, `hallway_read_inbox` (supports `wait_seconds` long-polling)
   - **Human-gated approvals**: `hallway_list_approvals`, `hallway_approve_message`, `hallway_reject_message`
@@ -108,4 +136,5 @@ Connect the plugin to your team's relay or a local P2P room, then run `bb hallwa
 
 - **`Cargo.toml` & `src/`**: Native Rust `hallway` binary (`iroh` P2P mesh & daemon, MCP server + Claude Channels, optional relay, CLI, watcher) + `tests/integration.rs`.
 - **`packages/bb-plugin-hallway`**: BB IDE plugin (`@get-bb/plugin-sdk`).
+- **`packages/hallway-client-plugin`**: Codex and Claude Code plugin with Hallway's MCP tools, shared-chat skill, and Claude Code mod.
 - **`packages/{protocol,relay,p2p,cli}`**: Legacy TypeScript workspace packages (still buildable/testable via `pnpm`).

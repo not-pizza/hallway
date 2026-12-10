@@ -183,6 +183,26 @@ impl HallwayClient {
         Ok(r.endpoints)
     }
 
+    pub async fn list_shared_with_me(
+        &self,
+        owner: Option<&str>,
+        query: Option<&str>,
+        include_offline: bool,
+    ) -> Result<Vec<Endpoint>, ClientError> {
+        let (me, mut endpoints) = tokio::try_join!(
+            self.whoami(None),
+            self.list_endpoints(owner, query, include_offline),
+        )?;
+        endpoints.retain(|endpoint| {
+            endpoint.owner != me.handle
+                && endpoint
+                    .allowlist
+                    .iter()
+                    .any(|handle| handle == &me.handle || handle == "*")
+        });
+        Ok(endpoints)
+    }
+
     pub async fn get_endpoint(&self, endpoint_id: &str) -> Result<Endpoint, ClientError> {
         let (owner, slug) = parse_endpoint_id(endpoint_id).map_err(|m| ClientError {
             status: 400,

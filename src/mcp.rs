@@ -17,10 +17,12 @@ use crate::protocol::{
     SendMessageInput, UpdateEndpointInput, DEFAULT_ENDPOINT_TTL_MS, VERSION,
 };
 
-const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_VERSION: &str = "2025-03-26";
 const MAX_WAIT_SECONDS: u64 = 180;
 const RELAY_POLL_CHUNK_MS: u64 = 55_000;
+const SHARED_CHATS_URI: &str = "ui://hallway/shared-chats.html";
+const SHARED_CHATS_MIME: &str = "text/html;profile=mcp-app";
 
 pub struct McpServerOptions {
     pub client: HallwayClient,
@@ -185,6 +187,24 @@ fn tools_list() -> Value {
             }
         },
         {
+            "name": "hallway_shared_with_me",
+            "description": "Open Hallway Shared with me and list coworker agent threads that allow your authenticated Hallway handle. Use this when the user wants to see or open chats shared with them.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": {
+                "title": "Hallway · Shared with me",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "_meta": {
+                "ui": { "resourceUri": SHARED_CHATS_URI },
+                "openai/outputTemplate": SHARED_CHATS_URI,
+                "openai/widgetAccessible": true,
+                "openai/ui": { "entrypoints": [{ "type": "global" }, { "type": "thread" }] }
+            }
+        },
+        {
             "name": "hallway_ask_agent",
             "description": "Ask a coworker's sanctioned agent thread (<owner>/<slug>) a question and block up to timeout_seconds (default 45, max 180) for the reply. You do NOT need to advertise your own session first.",
             "inputSchema": {
@@ -208,6 +228,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "hallway_send_message",
+            "_meta": { "openai/widgetAccessible": true },
             "description": "Send an asynchronous message to a coworker's advertised agent endpoint (<owner>/<slug>) without blocking for a reply. Never send bare acknowledgements or 'thanks'.",
             "inputSchema": {
                 "type": "object",
@@ -249,6 +270,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "hallway_get_conversation",
+            "_meta": { "openai/widgetAccessible": true },
             "description": "Fetch full details, turn budget status, and ordered message history for a Hallway conversation.",
             "inputSchema": {
                 "type": "object",
@@ -483,6 +505,11 @@ fn tools_list() -> Value {
 
 fn static_resources() -> Value {
     json!([
+        {
+            "uri": SHARED_CHATS_URI,
+            "name": "Hallway Shared with me",
+            "mimeType": SHARED_CHATS_MIME
+        },
         {
             "uri": "hallway://me",
             "name": "Hallway Identity & Session Status",
@@ -1032,6 +1059,24 @@ impl McpState {
                     });
                 }
                 tool_ok(payload)
+            }
+
+            "hallway_shared_with_me" => {
+                match self.client.list_shared_with_me(None, None, true).await {
+                    Ok(endpoints) => {
+                        let threads: Vec<Value> = endpoints.iter().map(|endpoint| json!({
+                            "id": endpoint.id,
+                            "title": endpoint.title,
+                            "presence": endpoint.presence,
+                            "mode": endpoint.mode
+                        })).collect();
+                        let payload = json!({ "threads": threads });
+                        let mut result = tool_ok(payload.clone());
+                        result["structuredContent"] = payload;
+                        result
+                    }
+                    Err(e) => map_err(e),
+                }
             }
 
             "hallway_list_agents" => {
@@ -1739,6 +1784,16 @@ impl McpState {
                 }]
             }))
         };
+
+        if uri == SHARED_CHATS_URI {
+            return Ok(json!({
+                "contents": [{
+                    "uri": SHARED_CHATS_URI,
+                    "mimeType": SHARED_CHATS_MIME,
+                    "text": include_str!("shared-chats.html")
+                }]
+            }));
+        }
 
         if uri == "hallway://me" {
             let me = self

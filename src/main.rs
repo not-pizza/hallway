@@ -81,6 +81,9 @@ enum Commands {
         query: Option<String>,
         #[arg(long)]
         online: bool,
+        /// List coworker agents that allow your Hallway handle
+        #[arg(long)]
+        shared_with_me: bool,
     },
     /// Advertise a coding session on Hallway
     Advertise {
@@ -1042,14 +1045,25 @@ async fn run() -> Result<()> {
             owner,
             query,
             online,
+            shared_with_me,
         } => {
-            let eps = client
-                .list_endpoints(owner.as_deref(), query.as_deref(), !online)
-                .await?;
+            let eps = if shared_with_me {
+                client
+                    .list_shared_with_me(owner.as_deref(), query.as_deref(), !online)
+                    .await?
+            } else {
+                client
+                    .list_endpoints(owner.as_deref(), query.as_deref(), !online)
+                    .await?
+            };
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&eps)?);
             } else if eps.is_empty() {
-                println!("No advertised agents.");
+                if shared_with_me {
+                    println!("No threads shared with you.");
+                } else {
+                    println!("No advertised agents.");
+                }
             } else {
                 for ep in eps {
                     let state = if ep.presence == EndpointPresence::MachineOffline {

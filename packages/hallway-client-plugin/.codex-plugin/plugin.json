@@ -1,0 +1,7 @@
+{
+  "name": "hallway",
+  "version": "0.1.0",
+  "description": "Open and message coworker threads shared with you on Hallway.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

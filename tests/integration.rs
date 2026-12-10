@@ -604,11 +604,11 @@ async fn two_mcp_servers_over_iroh_p2p_with_channels_progress_cancel_and_resourc
     carl_mcp.wait_id(1).await;
     carl_mcp.notify("notifications/initialized", json!({})).await;
 
-    // Verify all 17 tools have annotations
+    // Verify all tools have annotations
     sam_mcp.call(json!(2), "tools/list", json!({})).await;
     let tools_resp = sam_mcp.wait_id(2).await;
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 18);
     for t in tools {
         assert!(t["annotations"]["title"].is_string());
         assert!(t["annotations"]["readOnlyHint"].is_boolean());
@@ -859,5 +859,44 @@ async fn relay_auth_allowlist_approvals_and_turn_budget() {
     let ext = sam.extend_conversation(&sent.conversation.id, 5).await.unwrap();
     assert_eq!(ext.turn_budget, 25);
 
+    let mut mcp = McpHarness::spawn(McpServerOptions::new(alice.clone()));
+    mcp.call(json!(21), "tools/list", json!({})).await;
+    let tools = mcp.wait_id(21).await;
+    let shared_tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "hallway_shared_with_me")
+        .unwrap();
+    let uri = shared_tool["_meta"]["ui"]["resourceUri"].as_str().unwrap();
+    mcp.call(json!(22), "resources/read", json!({ "uri": uri })).await;
+    let resource = mcp.wait_id(22).await;
+    assert_eq!(
+        resource["result"]["contents"][0]["mimeType"],
+        "text/html;profile=mcp-app"
+    );
+
+    mcp.call(
+        json!(23),
+        "tools/call",
+        json!({ "name": "hallway_shared_with_me", "arguments": {} }),
+    ).await;
+    let list = mcp.wait_id(23).await;
+    assert_eq!(list["result"]["structuredContent"]["threads"][0]["id"], "sam/auth");
+    assert!(sam.list_shared_with_me(None, None, true).await.unwrap().is_empty());
+
+    sam.update_endpoint(
+        "sam/auth",
+        &hallway::protocol::UpdateEndpointInput {
+            allowlist: Some(vec![]),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(alice.list_shared_with_me(None, None, true).await.unwrap().is_empty());
+
+    mcp.close().await;
     relay.close().await;
 }

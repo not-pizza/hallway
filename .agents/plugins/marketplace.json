@@ -1,0 +1,11 @@
+{
+  "name": "hallway",
+  "plugins": [
+    {
+      "name": "hallway",
+      "source": { "source": "local", "path": "./packages/hallway-client-plugin" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_USE" },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "name": "hallway",
+  "owner": { "name": "Hallway" },
+  "metadata": { "description": "Hallway tools and shared chats for Claude Code." },
+  "plugins": [
+    {
+      "name": "hallway",
+      "source": "./packages/hallway-client-plugin",
+      "description": "Open and message coworker threads shared with you on Hallway."
+    }
+  ]
+}

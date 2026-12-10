@@ -17,6 +17,7 @@ import {
   type PluginNavPanelProps,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
+import "./shared-thread.css";
 import type {
   CandidateThread,
   ForkRecordView,
@@ -1587,12 +1588,15 @@ function RowSharedBadge({
   if (!shared) return null;
   return (
     <span
-      className="inline-flex items-center gap-1 text-[11px] text-muted-foreground"
+      className="inline-flex min-w-0 max-w-full items-center gap-1.5 text-[11px] text-muted-foreground"
       title={`Shared on Hallway as ${shared.endpointId} (${shared.mode}, ${shared.forkCount} forks)`}
     >
-      <BbIcon name="hallway/hallway" className="h-3 w-3" />
-      <span>{shared.slug}</span>
-      {shared.forkCount > 0 && <span>· {shared.forkCount}</span>}
+      <span className="hallway-shared-badge">
+        <BbIcon name="hallway/hallway" className="h-3 w-3" />
+        Shared
+      </span>
+      <span className="truncate">{shared.slug}</span>
+      {shared.forkCount > 0 && <span className="shrink-0">· {shared.forkCount}</span>}
     </span>
   );
 }

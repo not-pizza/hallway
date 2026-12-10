@@ -1,0 +1,35 @@
+.hallway-shared-badge {
+  --hallway-violet: #a481ef;
+  display: inline-flex;
+  position: relative;
+  isolation: isolate;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  overflow: hidden;
+  padding: 0 5px;
+  border: 1px solid color-mix(in srgb, var(--hallway-violet) 50%, transparent);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--hallway-violet) 16%, transparent);
+  color: color-mix(in srgb, var(--foreground) 75%, var(--hallway-violet));
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hallway-shared-badge::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(110deg, transparent 15%, rgb(199 175 255 / 52%) 50%, transparent 85%);
+    animation: hallway-shared-glimmer 8s ease-in-out infinite;
+  }
+}
+
+@keyframes hallway-shared-glimmer {
+  0% { transform: translateX(-105%); }
+  18%, 100% { transform: translateX(105%); }
+}

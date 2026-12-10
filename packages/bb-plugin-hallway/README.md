@@ -30,3 +30,5 @@ Once the room is running, open the Hallway plugin settings. Copy the `url` and `
 3. Open **Approvals** in Hallway to approve the question if prompted. The fork and its answer appear under the shared thread.
 
 To remove the thread from the directory, use its **Unshare** action in Hallway or run `bb hallway unshare <threadId>`.
+
+Turn on **Organize → Rows → Metadata** in the BB thread list to see a **Shared** badge and the Hallway endpoint name beneath each shared thread.

@@ -15,6 +15,7 @@ import {
   type EndpointStatus,
   type RelayEndpoint,
   type RelayMessage,
+  type RelaySendResult,
   type RelayUserInfo,
 } from "./relay-client.js";
 
@@ -337,6 +338,14 @@ export default async function plugin(bb: BbPluginApi) {
     `ALTER TABLE handled_messages ADD COLUMN error_text TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE handled_messages ADD COLUMN completed_at INTEGER`,
   ]);
+  db.exec(`CREATE TABLE IF NOT EXISTS pending_replies (
+    message_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    from_endpoint TEXT NOT NULL,
+    to_endpoint TEXT NOT NULL,
+    after_seq INTEGER NOT NULL
+  )`);
 
   const relay = new RelayHttpClient(async () => {
     const s = await settings.get();
@@ -507,6 +516,90 @@ export default async function plugin(bb: BbPluginApi) {
       bb.log.warn(
         `Failed to update status for ${shared.endpoint_id}: ${err instanceof Error ? err.message : String(err)}`,
       );
+    }
+  }
+
+  // A restart between BB accepting a task and us recording it must not start the task twice.
+  async function alreadyDelivered(threadId: string, prompt: string): Promise<boolean> {
+    const containsPrompt = (parts: readonly { type: string; text?: string }[]) =>
+      parts.some((part) => part.type === "text" && part.text === prompt);
+    const queued = await bb.sdk.threads.queuedMessages.list({ threadId });
+    if (queued.some((row) => containsPrompt(row.content))) return true;
+
+    let beforeSeq: string | undefined;
+    for (;;) {
+      const page = await bb.sdk.threads.events.list({
+        threadId, types: ["client/turn/requested"], order: "desc", limit: "100", beforeSeq,
+      });
+      if (!page.length) return false;
+      if (page.some((e) => e.type === "client/turn/requested" && containsPrompt(e.data.input))) return true;
+      const oldest = page[page.length - 1];
+      if (page.length < 100) return false;
+      beforeSeq = String(oldest.seq);
+    }
+  }
+
+  function watchAdHocReply(threadId: string | undefined, sent: RelaySendResult): void {
+    if (!threadId || !sent.message.fromEndpoint.endsWith("/_adhoc")) return;
+    db.prepare(
+      `INSERT OR IGNORE INTO pending_replies VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      sent.message.id, sent.conversation.id, threadId, sent.message.fromEndpoint,
+      sent.message.toEndpoint, sent.message.seq,
+    );
+  }
+
+  let drainingReplies = false;
+  async function drainAdHocReplies(signal: AbortSignal): Promise<void> {
+    if (drainingReplies) return;
+    drainingReplies = true;
+    try {
+      const rows = db.prepare(`SELECT * FROM pending_replies`).all() as {
+        message_id: string;
+        conversation_id: string;
+        thread_id: string;
+        from_endpoint: string;
+        to_endpoint: string;
+        after_seq: number;
+      }[];
+      const remove = db.prepare(`DELETE FROM pending_replies WHERE message_id = ?`);
+      for (const row of rows) {
+        if (signal.aborted) break;
+        try {
+          const { conversation, messages } = await relay.getConversation(row.conversation_id, signal);
+          const original = messages.find((message) => message.id === row.message_id);
+          const reply = messages.find((message) =>
+            message.replyTo === row.message_id &&
+            message.seq > row.after_seq &&
+            message.toEndpoint === row.from_endpoint &&
+            message.fromUser === row.to_endpoint.split("/")[0] &&
+            ["queued", "delivered", "acked"].includes(message.state),
+          );
+          if (!reply) {
+            if (conversation.state === "closed" || original?.state === "rejected") {
+              remove.run(row.message_id);
+            }
+            continue;
+          }
+          const prompt = [
+            "A reply to the Hallway message you sent arrived after the original tool call. Show the reply to your user. Send a follow-up only if your user requests one.",
+            formatUntrustedInbound(reply, "collaborate", false),
+          ].join("\n\n");
+          if (!await alreadyDelivered(row.thread_id, prompt)) {
+            await bb.sdk.threads.send({
+              threadId: row.thread_id,
+              mode: "queue-if-active",
+              input: [{ type: "text", text: prompt, mentions: [] }],
+            });
+          }
+          if (reply.state !== "acked") await relay.ackMessage(reply.id, signal);
+          remove.run(row.message_id);
+        } catch (error) {
+          if (!signal.aborted) bb.log.debug(`Could not check late Hallway reply in ${row.conversation_id}: ${String(error)}`);
+        }
+      }
+    } finally {
+      drainingReplies = false;
     }
   }
 
@@ -981,6 +1074,7 @@ export default async function plugin(bb: BbPluginApi) {
         },
         signal,
       );
+      watchAdHocReply(threadId, result);
       notifyUi("tool-send");
       return JSON.stringify(result, null, 2);
     },
@@ -1012,6 +1106,7 @@ export default async function plugin(bb: BbPluginApi) {
       );
 
       if (sent.targetPresence === "machine-offline") {
+        watchAdHocReply(threadId, sent);
         return JSON.stringify(
           {
             status: "target_offline",
@@ -1026,6 +1121,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
 
       if (sent.requiresApproval) {
+        watchAdHocReply(threadId, sent);
         return JSON.stringify(
           {
             status: "pending_approval",
@@ -1039,11 +1135,16 @@ export default async function plugin(bb: BbPluginApi) {
         );
       }
 
-      const waited = await relay.waitForReply(sent.conversation.id, {
-        afterSeq: sent.message.seq,
-        timeoutMs: timeoutSeconds * 1000,
-        signal,
-      });
+      let waited: Awaited<ReturnType<RelayHttpClient["waitForReply"]>> | undefined;
+      try {
+        waited = await relay.waitForReply(sent.conversation.id, {
+          afterSeq: sent.message.seq,
+          timeoutMs: timeoutSeconds * 1000,
+          signal,
+        });
+      } finally {
+        if (!waited?.reply) watchAdHocReply(threadId, sent);
+      }
 
       if (waited.reply) {
         return JSON.stringify(
@@ -1060,7 +1161,7 @@ export default async function plugin(bb: BbPluginApi) {
       return JSON.stringify(
         {
           status: "timed_out",
-          note: `No reply within ${timeoutSeconds}s.`,
+          note: `No reply within ${timeoutSeconds}s. Use hallway_wait_for_reply to check this conversation without sending again.`,
           conversationId: sent.conversation.id,
           sentMessageId: sent.message.id,
           afterSeq: sent.message.seq,
@@ -1068,6 +1169,26 @@ export default async function plugin(bb: BbPluginApi) {
         null,
         2,
       );
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "hallway_wait_for_reply",
+    description: "Check for a reply to a previous Hallway message without sending again. Use the conversationId and afterSeq from the original call.",
+    parameters: z.object({
+      conversationId: z.string().min(1),
+      afterSeq: z.number().int().nonnegative(),
+      timeoutSeconds: z.number().int().min(1).max(60).optional().default(15),
+    }),
+    async execute({ conversationId, afterSeq, timeoutSeconds }, { signal }) {
+      const { reply } = await relay.waitForReply(conversationId, {
+        afterSeq, timeoutMs: timeoutSeconds * 1000, signal,
+      });
+      return JSON.stringify({
+        status: reply ? "replied" : "timed_out",
+        conversationId,
+        reply: reply ? formatUntrustedInbound(reply, "collaborate", false) : null,
+      });
     },
   });
 
@@ -1137,6 +1258,7 @@ export default async function plugin(bb: BbPluginApi) {
     notifyUi("thread-archived");
   });
   bb.events.on("thread.deleted", async ({ thread }) => {
+    db.prepare(`DELETE FROM pending_replies WHERE thread_id = ?`).run(thread.id);
     const shared = getSharedByThread(thread.id);
     if (!shared) return;
     await relay.unadvertiseEndpoint(shared.endpoint_id).catch(() => {});
@@ -1163,6 +1285,7 @@ export default async function plugin(bb: BbPluginApi) {
             }
           }
           await drainAllSharedInboxes(signal);
+          await drainAdHocReplies(signal);
         }
       })();
 
@@ -1175,6 +1298,7 @@ export default async function plugin(bb: BbPluginApi) {
                 if (!evt.endpointId || getSharedByEndpoint(evt.endpointId)) {
                   void drainAllSharedInboxes(signal);
                 }
+                if (evt.endpointId?.endsWith("/_adhoc")) void drainAdHocReplies(signal);
               }
               if (
                 evt.type === "message.pending-approval" ||
@@ -1187,6 +1311,7 @@ export default async function plugin(bb: BbPluginApi) {
               backoffMs = 1_000;
               notifyUi("sse-connected");
               void drainAllSharedInboxes(signal);
+              void drainAdHocReplies(signal);
             },
           );
         } catch (err) {

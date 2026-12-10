@@ -209,6 +209,7 @@ async fn iroh_p2p_mesh_discovery_qa_approvals_and_offline_outbox() {
     let chris_id = PeerIdentity::generate("chris", Some("Chris"));
 
     let (room, _, _) = create_room_invite("iroh-team", vec![bob_id.peer_id.clone()]);
+    let bob_db = std::env::temp_dir().join(format!("hallway-test-{}.db", bob_id.peer_id));
 
     let bob_node = start_p2p_node(P2pNodeOptions {
         identity: bob_id.clone(),
@@ -216,7 +217,7 @@ async fn iroh_p2p_mesh_discovery_qa_approvals_and_offline_outbox() {
         room_secret: room.secret.clone(),
         bootstrap_peers: vec![],
         bootstrap_addrs: vec![],
-        db_path: None,
+        db_path: Some(bob_db.clone()),
         host: "127.0.0.1".to_string(),
         port: 0,
         local_token: Some("tok_bob".to_string()),
@@ -396,6 +397,33 @@ async fn iroh_p2p_mesh_discovery_qa_approvals_and_offline_outbox() {
     assert_eq!(bob_inbox2.messages.len(), 1);
     assert_eq!(bob_inbox2.messages[0].from_user, "chris");
 
+    // Bob opens an ad-hoc conversation and disconnects before Alice replies.
+    let alice_endpoint = AdvertiseEndpointInput {
+        slug: "build".into(),
+        title: "Build".into(),
+        description: String::new(),
+        agent_kind: "bb-agent".into(),
+        machine: String::new(),
+        project: String::new(),
+        branch: String::new(),
+        status: EndpointStatus::Idle,
+        status_note: String::new(),
+        allowlist: vec!["bob".into()],
+        mode: EndpointMode::AskOnly,
+        ttl_ms: DEFAULT_ENDPOINT_TTL_MS,
+    };
+    alice.advertise_endpoint(&alice_endpoint).await.unwrap();
+    wait_until(3000, "bob discovering alice/build", || async {
+        bob.get_endpoint("alice/build").await.is_ok()
+    }).await;
+    let question = bob.send_message(&SendMessageInput {
+        to_endpoint: "alice/build".into(),
+        from_endpoint: None,
+        conversation_id: None,
+        reply_to: None,
+        body: "Can you check the build?".into(),
+    }).await.unwrap();
+
     // Bob goes offline -> Alice sees machine-offline and queues message in persistent outbox
     bob_node.close().await;
     wait_until(3000, "bob/payments offline", || async {
@@ -419,6 +447,9 @@ async fn iroh_p2p_mesh_discovery_qa_approvals_and_offline_outbox() {
         .unwrap();
     assert_eq!(offline_send.target_presence, EndpointPresence::MachineOffline);
     assert_eq!(alice_node.get_status().pending_outbox, 1);
+    let late_reply = alice.reply_message(&question.message.id, "Build passed.", None).await.unwrap();
+    assert_eq!(late_reply.target_presence, EndpointPresence::MachineOffline);
+    assert_eq!(alice_node.get_status().pending_outbox, 2);
 
     // Bob reconnects -> dials Alice -> Alice's outbox auto-flushes!
     let bob_reborn = start_p2p_node(P2pNodeOptions {
@@ -427,7 +458,7 @@ async fn iroh_p2p_mesh_discovery_qa_approvals_and_offline_outbox() {
         room_secret: room.secret.clone(),
         bootstrap_peers: vec![],
         bootstrap_addrs: vec![alice_node.iroh_addr.clone()],
-        db_path: None,
+        db_path: Some(bob_db.clone()),
         host: "127.0.0.1".to_string(),
         port: 0,
         local_token: Some("tok_bob2".to_string()),
@@ -467,11 +498,16 @@ async fn iroh_p2p_mesh_discovery_qa_approvals_and_offline_outbox() {
         alice_node.get_status().pending_outbox == 0
     })
     .await;
+    let reply = bob2.wait_for_reply(&question.conversation.id, question.message.seq, 1000)
+        .await.unwrap().reply.expect("late reply to bob/_adhoc");
+    assert_eq!(reply.id, late_reply.message.id);
+    assert_eq!(reply.body, "Build passed.");
 
     bob_reborn.close().await;
     alice_node.close().await;
     chris_node.close().await;
     intruder_node.close().await;
+    std::fs::remove_file(&bob_db).unwrap();
 }
 
 #[tokio::test]

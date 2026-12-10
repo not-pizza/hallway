@@ -344,6 +344,18 @@ export class RelayHttpClient {
     );
   }
 
+  getConversation(conversationId: string, signal?: AbortSignal): Promise<{
+    conversation: RelayConversation;
+    messages: RelayMessage[];
+  }> {
+    return this.request(
+      "GET",
+      `/v1/conversations/${encodeURIComponent(conversationId)}`,
+      undefined,
+      signal,
+    );
+  }
+
   async streamEvents(
     signal: AbortSignal,
     onEvent: (evt: RelayWakeupEvent) => void,

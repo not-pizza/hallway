@@ -1425,7 +1425,7 @@ impl P2pCore {
             .unwrap_or_else(|| gen_id("conv"));
         let msg_id = gen_id("msg");
 
-        {
+        let wire = {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(|e| {
                 ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())
@@ -1480,6 +1480,29 @@ impl P2pCore {
                     now
                 ],
             );
+            let wire = WireMessage::MessageDeliver {
+                message_id: msg_id.clone(),
+                conversation_id: conv_id.clone(),
+                from_user: self.identity.handle.clone(),
+                from_endpoint: from_endpoint.clone(),
+                to_user: to_owner.to_string(),
+                to_endpoint: input.to_endpoint.clone(),
+                body: input.body,
+                reply_to: input.reply_to,
+                created_at: now,
+            };
+            // Persist before looking up the connection. A reconnect can flush the outbox
+            // while this request is still waiting for the first delivery receipt.
+            let payload = serde_json::to_string(&wire).map_err(|e| {
+                ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, "serialization_error", e.to_string())
+            })?;
+            tx.execute(
+                "INSERT INTO outbox (message_id, target_user, target_endpoint, payload_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![&msg_id, to_owner, &input.to_endpoint, payload, now],
+            ).map_err(|e| {
+                ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())
+            })?;
             Self::log_audit(
                 &tx,
                 "message.sent_p2p",
@@ -1492,18 +1515,7 @@ impl P2pCore {
             tx.commit().map_err(|e| {
                 ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())
             })?;
-        }
-
-        let wire = WireMessage::MessageDeliver {
-            message_id: msg_id.clone(),
-            conversation_id: conv_id.clone(),
-            from_user: self.identity.handle.clone(),
-            from_endpoint,
-            to_user: to_owner.to_string(),
-            to_endpoint: input.to_endpoint.clone(),
-            body: input.body,
-            reply_to: input.reply_to,
-            created_at: now,
+            wire
         };
 
         let connected_for_handle = self.find_connected_peers_by_handle(to_owner);
@@ -1532,38 +1544,28 @@ impl P2pCore {
                 .unwrap()
                 .insert(msg_id.clone(), tx);
 
-            if self.send_to_peer(&pid, wire.clone()) {
-                match tokio::time::timeout(Duration::from_secs(4), rx).await {
-                    Ok(Ok(WireMessage::MessageReceipt {
-                        state,
-                        target_presence: tp,
-                        target_status: ts,
-                        error,
-                        ..
-                    })) => {
-                        if let Some(err) = error {
-                            return Err(ApiErr::new(
-                                StatusCode::from_u16(err.status)
-                                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                                err.code,
-                                err.message,
-                            ));
-                        }
-                        target_presence = tp.unwrap_or(EndpointPresence::Online);
-                        target_status = ts.unwrap_or(target_status);
-                        requires_approval = state == Some(MessageState::PendingApproval);
+            if self.send_to_peer(&pid, wire) {
+                if let Ok(Ok(WireMessage::MessageReceipt {
+                    state,
+                    target_presence: tp,
+                    target_status: ts,
+                    error,
+                    ..
+                })) = tokio::time::timeout(Duration::from_secs(4), rx).await {
+                    if let Some(err) = error {
+                        return Err(ApiErr::new(
+                            StatusCode::from_u16(err.status)
+                                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                            err.code,
+                            err.message,
+                        ));
                     }
-                    _ => {
-                        self.receipt_waiters.lock().unwrap().remove(&msg_id);
-                        self.queue_outbox(&msg_id, to_owner, &input.to_endpoint, &wire, now);
-                    }
+                    target_presence = tp.unwrap_or(EndpointPresence::Online);
+                    target_status = ts.unwrap_or(target_status);
+                    requires_approval = state == Some(MessageState::PendingApproval);
                 }
-            } else {
-                self.receipt_waiters.lock().unwrap().remove(&msg_id);
-                self.queue_outbox(&msg_id, to_owner, &input.to_endpoint, &wire, now);
             }
-        } else {
-            self.queue_outbox(&msg_id, to_owner, &input.to_endpoint, &wire, now);
+            self.receipt_waiters.lock().unwrap().remove(&msg_id);
         }
 
         let db = self.db.lock().unwrap();
@@ -1574,28 +1576,6 @@ impl P2pCore {
             target_status,
             requires_approval,
         })
-    }
-
-    fn queue_outbox(
-        &self,
-        msg_id: &str,
-        target_user: &str,
-        target_endpoint: &str,
-        wire: &WireMessage,
-        now: i64,
-    ) {
-        let db = self.db.lock().unwrap();
-        let _ = db.execute(
-            "INSERT OR REPLACE INTO outbox (message_id, target_user, target_endpoint, payload_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                msg_id,
-                target_user,
-                target_endpoint,
-                serde_json::to_string(wire).unwrap(),
-                now
-            ],
-        );
     }
 }
 
@@ -1658,33 +1638,19 @@ async fn run_peer_connection(
     let (tx, mut rx) = mpsc::unbounded_channel::<WireMessage>();
     let connected_at = now_ms();
 
-    // Deterministic glare tie-break if a simultaneous connection already exists
-    let should_register = {
-        let peers = core.peers.lock().unwrap();
-        if let Some(existing) = peers.get(&remote_id_str) {
-            let new_wins = if my_id.to_string() < remote_id_str {
-                initiator_is_local
-            } else {
-                !initiator_is_local
-            };
-            if new_wins && !existing.initiator_is_local == initiator_is_local {
-                existing.conn.close(0u32.into(), b"replaced by tie-break");
-                true
-            } else {
-                false
-            }
-        } else {
-            true
-        }
-    };
-
-    if !should_register {
-        conn.close(0u32.into(), b"duplicate connection");
-        return;
-    }
-
+    // Both sides prefer the connection opened by the smaller peer ID.
     {
         let mut peers = core.peers.lock().unwrap();
+        if let Some(existing) = peers.get(&remote_id_str) {
+            let prefer_local_initiator = my_id.to_string() < remote_id_str;
+            if existing.initiator_is_local == initiator_is_local
+                || initiator_is_local != prefer_local_initiator
+            {
+                conn.close(0u32.into(), b"duplicate connection");
+                return;
+            }
+            existing.conn.close(0u32.into(), b"replaced by tie-break");
+        }
         peers.insert(
             remote_id_str.clone(),
             ActivePeer {
@@ -1744,7 +1710,7 @@ async fn run_peer_connection(
         let mut peers = core.peers.lock().unwrap();
         if peers
             .get(&remote_id_str)
-            .map(|p| p.connected_at == connected_at)
+            .map(|p| p.conn.stable_id() == conn.stable_id())
             .unwrap_or(false)
         {
             peers.remove(&remote_id_str);

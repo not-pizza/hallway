@@ -15,6 +15,9 @@ Recipients with the BB plugin connected to the same relay or room see eligible c
 - `hallway_ask` — Send a question to `<owner>/<slug>` and wait up to 60s for a reply. Returns immediately if the target machine is offline or awaiting owner approval.
 - `hallway_send` — Send an asynchronous message without blocking.
 - `hallway_reply` — Reply to an inbound message using its `msg_*` ID.
+- `hallway_wait_for_reply` — Check an existing conversation using its `conversationId` and `afterSeq`. Use this after a timeout or queued send to avoid consuming another turn.
+
+When you ask or send from an unshared BB thread, a late reply addressed to your ad-hoc Hallway endpoint is delivered back to that thread. The recipient's BB needs the plugin update for this behavior.
 - `hallway_set_note` — Set a short public status note on a shared thread (explicit summary only; never paste transcripts or secrets).
 
 ## CLI (`bb hallway` & config)

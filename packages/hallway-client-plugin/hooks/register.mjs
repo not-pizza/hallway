@@ -16,6 +16,11 @@ let messages = [];
 let status = "";
 let busy = false;
 let draft = "";
+let timeline = null;
+let timelineState = "";
+let timelineTimer;
+let timelineRequest;
+
 const conversations = new Map();
 
 async function update($, action) {
@@ -41,6 +46,43 @@ async function readChat($) {
   }
 }
 
+function resetTimeline() {
+  timelineTimer?.cancel();
+  timelineTimer = undefined;
+  timeline = null;
+  timelineState = "";
+  timelineRequest = undefined;
+}
+
+async function readTimeline($) {
+  const target = selected;
+  if (!target || target.mode !== "collaborate" || timelineRequest === target) return;
+  timelineRequest = target;
+  try {
+    const after = timeline ? ["--after", timeline.revision] : [];
+    const view = await hallway($, ["thread-view", ...after, target.id]);
+    if (selected !== target) return;
+    timelineState = view.state;
+    if (view.state === "snapshot") timeline = view.snapshot;
+    if (view.state === "unavailable") timeline = null;
+  } catch {
+    if (selected === target) timelineState = "offline";
+  } finally {
+    if (timelineRequest === target) timelineRequest = undefined;
+  }
+}
+
+function scheduleTimeline($) {
+  if (timelineTimer || !selected || selected.mode !== "collaborate") return;
+  const target = selected;
+  timelineTimer = $.clock.after(timelineState === "unavailable" ? 5_000 : 2_000, async () => {
+    timelineTimer = undefined;
+    if (selected !== target) return;
+    await readTimeline($);
+    if (selected === target) $.ui.invalidate("ui.render");
+  });
+}
+
 export function register(on) {
   on("session.start", async ($, event, next) => {
     await $.command.register({
@@ -55,6 +97,7 @@ export function register(on) {
     await $.ui.open({ id: pane, title: "Hallway", focus: true, closeOnEscape: true });
     await update($, async () => {
       selected = null;
+      resetTimeline();
       threads = await hallway($, ["agents", "--shared-with-me"]);
     });
     return {};
@@ -68,11 +111,11 @@ export function register(on) {
       key, label, onPress: () => update($, action),
     });
     const refresh = button("refresh", "Refresh", async () => {
-      if (selected) await readChat($);
+      if (selected) await Promise.all([readChat($), readTimeline($)]);
       else threads = await hallway($, ["agents", "--shared-with-me"]);
     });
     const heading = Text({ bold: true, children: [selected
-      ? terminalText(selected.title || selected.id)
+      ? terminalText(timeline?.title || selected.title || selected.id)
       : "Shared with me"] });
     const children = [heading, refresh];
     if (busy) children.push(text("Working…"));
@@ -84,21 +127,24 @@ export function register(on) {
         children.push(button(thread.id, terminalText(
           `${thread.title || thread.id} · ${thread.id}${thread.presence === "machine-offline" ? " · Offline" : ""}`,
         ), async () => {
-          selected = thread;
+          resetTimeline();
+          selected = { ...thread };
           messages = [];
           draft = "";
-          await readChat($);
+          await Promise.all([readChat($), readTimeline($)]);
         }));
       }
     } else {
+      scheduleTimeline($);
       const endpoint = selected.id;
       const conversation = conversations.get(endpoint);
       children.push(button("back", "All chats", async () => {
         selected = null;
+        resetTimeline();
         threads = await hallway($, ["agents", "--shared-with-me"]);
       }));
-      if (conversation) children.push(text(conversation));
-      for (const message of messages.slice(-8)) {
+      if (!timeline && conversation) children.push(text(conversation));
+      for (const message of timeline ? [] : messages.slice(-8)) {
         children.push(Text({
           key: message.id,
           maxLines: 5,
@@ -123,7 +169,7 @@ export function register(on) {
           else if (sent.targetPresence === "machine-offline") status = "Queued for delivery.";
         }),
       }));
-      children.push(Input({
+      if (!timeline) children.push(Input({
         key: `resume-${endpoint}`,
         label: "Conversation ID",
         value: "",
@@ -140,6 +186,20 @@ export function register(on) {
           messages = detail.messages;
         }),
       }));
+      if (timelineState === "offline") children.push(text("Thread offline · reconnecting"));
+      if (timeline) {
+        children.push(text(terminalText(timeline.status)
+          + (timeline.planMode ? " · Plan mode" : "")
+          + (timeline.truncated ? " · Showing recent activity" : "")));
+        for (const task of timeline.tasks) {
+          children.push(text(terminalText(`${task.text} · ${task.status.replaceAll("_", " ")}`)));
+        }
+        for (const row of timeline.rows) {
+          const line = row.kind === "message" ? `${row.role}: ${row.text}` : `${row.label} · ${row.status}`;
+          children.push(Text({ key: row.id, children: [terminalText(line)] }));
+        }
+      }
+
     }
     return Box({ flexDirection: "column", children });
   });

@@ -14,6 +14,7 @@ use hallway::protocol::{
     SendMessageInput, DEFAULT_ENDPOINT_TTL_MS,
 };
 use hallway::relay::{start_relay_server, RelayOptions};
+use hallway::thread_view::{ThreadRow, ThreadView};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -32,6 +33,31 @@ where
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     panic!("Timed out after {timeout_ms}ms waiting for {label}");
+}
+
+async fn publish_timeline(
+    url: &str,
+    token: &str,
+    endpoint: &str,
+    peer: Option<&str>,
+    revision: &str,
+) -> reqwest::StatusCode {
+    reqwest::Client::new()
+        .put(format!("{url}/v1/thread-views/{endpoint}"))
+        .bearer_auth(token)
+        .json(&json!({
+            "grants": [{
+                "recipient": "alice",
+                "peerId": peer,
+                "snapshot": {
+                    "revision": revision, "title": "Assigned child", "status": "running",
+                    "rows": [{ "kind": "message", "id": "one", "role": "assistant", "text": "Fixture progress" }],
+                    "tasks": [{ "text": "Run checks", "status": "in_progress" }],
+                    "truncated": false, "planMode": true
+                }
+            }]
+        }))
+        .send().await.unwrap().status()
 }
 
 struct McpHarness {
@@ -424,6 +450,63 @@ async fn iroh_p2p_mesh_discovery_qa_approvals_and_offline_outbox() {
         body: "Can you check the build?".into(),
     }).await.unwrap();
 
+    bob.update_endpoint(
+        "bob/payments",
+        &hallway::protocol::UpdateEndpointInput {
+            mode: Some(EndpointMode::Collaborate),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    wait_until(3000, "collaborative endpoint syncing", || async {
+        alice
+            .get_endpoint("bob/payments")
+            .await
+            .is_ok_and(|ep| ep.mode == EndpointMode::Collaborate)
+    })
+    .await;
+    let key = alice_id.peer_id.as_str();
+    let bob_token = bob_node.token.as_deref().unwrap();
+    assert_eq!(
+        publish_timeline(
+            &bob_node.url,
+            bob_token,
+            "bob/payments",
+            Some(&chris_id.peer_id),
+            "first"
+        )
+        .await,
+        204
+    );
+    assert!(matches!(
+        alice.thread_view("bob/payments", None).await.unwrap(),
+        ThreadView::Unavailable
+    ));
+    assert_eq!(
+        publish_timeline(&bob_node.url, bob_token, "bob/payments", Some(key), "first").await,
+        204
+    );
+    let ThreadView::Snapshot { snapshot } = alice.thread_view("bob/payments", None).await.unwrap()
+    else {
+        panic!("expected the assigned child timeline over iroh");
+    };
+    assert!(
+        matches!(&snapshot.rows[0], ThreadRow::Message { text, .. } if text == "Fixture progress")
+    );
+    assert!(matches!(
+        alice
+            .thread_view("bob/payments", Some("first"))
+            .await
+            .unwrap(),
+        ThreadView::Unchanged
+    ));
+    assert!(matches!(
+        chris.thread_view("bob/payments", None).await.unwrap(),
+        ThreadView::Unavailable
+    ));
+
     // Bob goes offline -> Alice sees machine-offline and queues message in persistent outbox
     bob_node.close().await;
     wait_until(3000, "bob/payments offline", || async {
@@ -434,6 +517,14 @@ async fn iroh_p2p_mesh_discovery_qa_approvals_and_offline_outbox() {
             .unwrap_or(false)
     })
     .await;
+
+    assert!(matches!(
+        alice
+            .thread_view("bob/payments", Some("first"))
+            .await
+            .unwrap(),
+        ThreadView::Offline
+    ));
 
     let offline_send = alice
         .send_message(&SendMessageInput {
@@ -502,6 +593,52 @@ async fn iroh_p2p_mesh_discovery_qa_approvals_and_offline_outbox() {
         .await.unwrap().reply.expect("late reply to bob/_adhoc");
     assert_eq!(reply.id, late_reply.message.id);
     assert_eq!(reply.body, "Build passed.");
+
+    bob2.update_endpoint(
+        "bob/payments",
+        &hallway::protocol::UpdateEndpointInput {
+            mode: Some(EndpointMode::Collaborate),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        publish_timeline(
+            &bob_reborn.url,
+            bob_reborn.token.as_deref().unwrap(),
+            "bob/payments",
+            Some(key),
+            "second"
+        )
+        .await,
+        204
+    );
+    wait_until(3000, "timeline catches up after host restart", || async {
+        matches!(
+            alice.thread_view("bob/payments", Some("first")).await,
+            Ok(ThreadView::Snapshot { snapshot }) if snapshot.revision == "second"
+        )
+    })
+    .await;
+    bob2.update_endpoint(
+        "bob/payments",
+        &hallway::protocol::UpdateEndpointInput {
+            allowlist: Some(vec!["*".to_string()]),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        alice
+            .thread_view("bob/payments", Some("second"))
+            .await
+            .unwrap(),
+        ThreadView::Unavailable
+    ));
 
     bob_reborn.close().await;
     alice_node.close().await;
@@ -608,7 +745,7 @@ async fn two_mcp_servers_over_iroh_p2p_with_channels_progress_cancel_and_resourc
     sam_mcp.call(json!(2), "tools/list", json!({})).await;
     let tools_resp = sam_mcp.wait_id(2).await;
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 18);
     for t in tools {
         assert!(t["annotations"]["title"].is_string());
         assert!(t["annotations"]["readOnlyHint"].is_boolean());
@@ -874,7 +1011,70 @@ async fn relay_auth_allowlist_approvals_and_unlimited_turns() {
     assert_eq!(last.turn_count, 26);
     assert_eq!(last.state, hallway::protocol::ConversationState::Open);
 
+    sam.update_endpoint(
+        "sam/auth",
+        &hallway::protocol::UpdateEndpointInput {
+            mode: Some(EndpointMode::Collaborate),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let sam_token = relay.create_token("sam", "timeline");
+    let recipient_token = relay.create_token("alice", "timeline");
+    assert_eq!(
+        publish_timeline(&relay.url, &recipient_token, "sam/auth", None, "relay").await,
+        403
+    );
+    assert_eq!(
+        publish_timeline(&relay.url, &sam_token, "sam/auth", None, "relay").await,
+        204
+    );
+
     let mut mcp = McpHarness::spawn(McpServerOptions::new(alice.clone()));
+    mcp.call(
+        json!(20),
+        "tools/call",
+        json!({
+            "name": "hallway_thread_view",
+            "arguments": { "endpoint": "sam/auth" }
+        }),
+    )
+    .await;
+    let live = mcp.wait_id(20).await;
+    assert_eq!(live["result"]["structuredContent"]["state"], "snapshot");
+    assert_eq!(
+        live["result"]["structuredContent"]["snapshot"]["revision"],
+        "relay"
+    );
+    // Remove only the published view, preserving the established messaging test.
+    assert_eq!(
+        reqwest::Client::new()
+            .put(format!("{}/v1/thread-views/sam/auth", relay.url))
+            .bearer_auth(&sam_token)
+            .json(&json!({ "grants": [] }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert!(matches!(
+        alice.thread_view("sam/auth", Some("relay")).await.unwrap(),
+        ThreadView::Unavailable
+    ));
+    sam.update_endpoint(
+        "sam/auth",
+        &hallway::protocol::UpdateEndpointInput {
+            mode: Some(EndpointMode::AskOnly),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
     mcp.call(json!(21), "tools/list", json!({})).await;
     let tools = mcp.wait_id(21).await;
     let shared_tool = tools["result"]["tools"]

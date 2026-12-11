@@ -19,8 +19,8 @@
     #threads { display: grid; gap: 6px; }
     #threads button { width: 100%; text-align: left; }
     small { display: block; opacity: .75; }
-    #messages { max-height: 300px; overflow-y: auto; }
-    #messages li { padding: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    #messages, #timeline { max-height: 300px; overflow-y: auto; }
+    #messages li, #timeline li { padding: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
     textarea, input { min-width: 0; flex: 1; }
     p:empty { display: none; }
     details { margin-top: 8px; }
@@ -34,7 +34,10 @@
   <ul id="threads" aria-label="Threads shared with me"></ul>
   <section id="chat" hidden>
     <header><h2 id="title"></h2><button id="back" type="button">All chats</button></header>
-    <ul id="messages" aria-label="Messages"></ul>
+    <p id="timeline-status" role="status"></p>
+    <ul id="tasks" aria-label="Current plan" hidden></ul>
+    <ul id="timeline" aria-label="Thread timeline" hidden></ul>
+    <ul id="messages" aria-label="Hallway conversation"></ul>
     <form id="compose">
       <textarea id="draft" aria-label="Message" rows="2" placeholder="Message this thread" required></textarea>
       <button type="submit">Send</button>
@@ -56,6 +59,10 @@
   let endpoint = null;
   let busy = false;
   let hasInitialList = false;
+  let timelineRevision;
+  let timelineSelection = 0;
+  let timelineTimer;
+
 
   function post(message) {
     window.parent.postMessage({ jsonrpc: "2.0", ...message }, "*");
@@ -83,7 +90,28 @@
     return result?.structuredContent ?? (content ? JSON.parse(content) : result);
   }
 
+  function browserToken() {
+    if (window.parent !== window || !/^127\.0\.0\.1:\d+$/.test(location.host)) return null;
+    const token = location.hash.slice(1);
+    if (/^[a-f0-9]{64}$/.test(token)) {
+      sessionStorage.setItem("hallway-viewer", token);
+      history.replaceState(null, "", location.pathname);
+    }
+    return sessionStorage.getItem("hallway-viewer");
+  }
+  const token = browserToken();
+
   function call(name, args = {}) {
+    if (token) {
+      return fetch("/api", {
+        method: "POST",
+        headers: { "authorization": "Bearer " + token, "content-type": "application/json" },
+        body: JSON.stringify({ name, arguments: args }),
+      }).then((response) => {
+        if (!response.ok) throw new Error("Open the link printed by hallway shared-chats to reconnect.");
+        return response.json();
+      }).then(unpack);
+    }
     const callTool = window.openai?.callTool;
     return (typeof callTool === "function"
       ? window.openai.callTool(name, args)
@@ -109,6 +137,7 @@
         get("messages").replaceChildren();
         get("threads").hidden = true;
         get("chat").hidden = false;
+        startTimeline();
         await refreshChat();
       });
       row.append(button);
@@ -128,6 +157,84 @@
       return row;
     }));
     list.scrollTop = list.scrollHeight;
+  }
+
+  function clearTimeline() {
+    timelineRevision = undefined;
+    get("timeline-status").textContent = "";
+    for (const id of ["tasks", "timeline"]) {
+      get(id).replaceChildren();
+      get(id).hidden = true;
+    }
+    get("messages").hidden = false;
+  }
+
+  function showTimeline(snapshot) {
+    get("title").textContent = snapshot.title;
+    get("timeline-status").textContent = snapshot.status + (snapshot.planMode ? " · Plan mode" : "")
+      + (snapshot.truncated ? " · Showing recent activity" : "");
+    get("tasks").replaceChildren(...snapshot.tasks.map((task) => {
+      const item = document.createElement("li");
+      item.textContent = task.text + " · " + task.status.replaceAll("_", " ");
+      return item;
+    }));
+    get("tasks").hidden = !snapshot.tasks.length;
+
+    const list = get("timeline");
+    const atBottom = list.hidden || list.scrollHeight - list.scrollTop - list.clientHeight < 24;
+    list.replaceChildren(...snapshot.rows.map((row) => {
+      const item = document.createElement("li");
+      if (row.kind === "message") {
+        const label = document.createElement("small");
+        label.textContent = row.role === "user" ? "User" : "Assistant";
+        item.append(label, document.createTextNode(row.text));
+      } else {
+        item.textContent = row.label + " · " + row.status;
+      }
+      return item;
+    }));
+    list.hidden = false;
+    if (atBottom) list.scrollTop = list.scrollHeight;
+    get("messages").hidden = true;
+  }
+
+  function startTimeline() {
+    clearTimeout(timelineTimer);
+    clearTimeline();
+    const selection = ++timelineSelection;
+    if (!endpoint) return;
+
+    let lastSnapshot;
+    async function poll() {
+      if (selection !== timelineSelection) return;
+      let delay = 2000;
+      try {
+        const view = await call("hallway_thread_view", { endpoint, ...(timelineRevision && { after: timelineRevision }) });
+        if (selection !== timelineSelection) return;
+        if (view.state === "snapshot") {
+          lastSnapshot = view.snapshot;
+          timelineRevision = lastSnapshot.revision;
+          showTimeline(lastSnapshot);
+        } else if (view.state === "unchanged" && lastSnapshot) {
+          get("timeline-status").textContent = lastSnapshot.status + (lastSnapshot.planMode ? " · Plan mode" : "")
+            + (lastSnapshot.truncated ? " · Showing recent activity" : "");
+        } else if (view.state === "unavailable") {
+          lastSnapshot = undefined;
+          clearTimeline();
+          delay = 5000;
+        } else if (view.state === "offline") {
+          get("timeline-status").textContent = "Thread offline · reconnecting";
+        }
+      } catch {
+        if (selection === timelineSelection) {
+          if (lastSnapshot) get("timeline-status").textContent = "Thread offline · reconnecting";
+          delay = 5000;
+        }
+      } finally {
+        if (selection === timelineSelection) timelineTimer = setTimeout(poll, delay);
+      }
+    }
+    void poll();
   }
 
   async function refreshChat() {
@@ -154,11 +261,15 @@
   }
 
   get("refresh").onclick = () => run(async () => {
-    if (endpoint) await refreshChat();
+    if (endpoint) {
+      startTimeline();
+      await refreshChat();
+    }
     else showThreads(await call("hallway_shared_with_me"));
   });
   get("back").onclick = () => run(async () => {
     endpoint = null;
+    startTimeline();
     get("chat").hidden = true;
     get("threads").hidden = false;
     showThreads(await call("hallway_shared_with_me"));
@@ -221,7 +332,7 @@
   });
   window.addEventListener("openai:set_globals", (event) => receive(event.detail?.globals?.toolOutput));
   if (window.openai?.toolOutput) receive(window.openai.toolOutput);
-  if (typeof window.openai?.callTool === "function") {
+  if (token || typeof window.openai?.callTool === "function") {
     if (!hasInitialList) get("refresh").click();
   } else {
     request("ui/initialize", {

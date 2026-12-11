@@ -203,6 +203,34 @@ impl HallwayClient {
         Ok(endpoints)
     }
 
+    pub async fn thread_view(
+        &self,
+        endpoint_id: &str,
+        after: Option<&str>,
+    ) -> Result<crate::thread_view::ThreadView, ClientError> {
+        let (owner, slug) = parse_endpoint_id(endpoint_id).map_err(|message| ClientError {
+            status: 400,
+            code: "invalid_endpoint".to_string(),
+            message,
+        })?;
+        let mut path = format!(
+            "/v1/thread-views/{}/{}",
+            urlencoding::encode(owner),
+            urlencoding::encode(slug)
+        );
+        if let Some(after) = after {
+            path.push_str(&format!("?after={}", urlencoding::encode(after)));
+        }
+        match self
+            .request::<_, ()>(Method::GET, &path, None, Some(Duration::from_secs(6)))
+            .await
+        {
+            // Older Hallway daemons and relays lack this route.
+            Err(error) if error.status == 404 => Ok(crate::thread_view::ThreadView::Unavailable),
+            result => result,
+        }
+    }
+
     pub async fn get_endpoint(&self, endpoint_id: &str) -> Result<Endpoint, ClientError> {
         let (owner, slug) = parse_endpoint_id(endpoint_id).map_err(|m| ClientError {
             status: 400,

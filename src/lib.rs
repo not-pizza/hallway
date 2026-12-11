@@ -6,3 +6,4 @@ pub mod p2p;
 pub mod protocol;
 pub mod relay;
 pub mod watch;
+pub mod thread_view;

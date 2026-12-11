@@ -34,6 +34,7 @@ use crate::protocol::{
     SendMessageResult, UpdateEndpointInput, UserInfo, WaitReplyResponse, WakeupEvent,
     DEFAULT_ENDPOINT_TTL_MS, MAX_MESSAGE_BYTES, VERSION,
 };
+use crate::thread_view::{PublishThreadViews, ThreadView, ThreadViewQuery, ThreadViews};
 
 pub struct RelayOptions {
     pub host: String,
@@ -72,6 +73,7 @@ impl RunningRelay {
 }
 
 struct RelayState {
+    thread_views: ThreadViews,
     db: Mutex<SqlConnection>,
     allow_dev_auth: bool,
     trust_tailscale_headers: bool,
@@ -647,6 +649,7 @@ pub async fn start_relay_server(opts: RelayOptions) -> Result<RunningRelay> {
 
     let (events_tx, _) = broadcast::channel(512);
     let state = Arc::new(RelayState {
+        thread_views: ThreadViews::default(),
         db: Mutex::new(db),
         allow_dev_auth: opts.allow_dev_auth,
         trust_tailscale_headers: opts.trust_tailscale_headers,
@@ -670,6 +673,10 @@ pub async fn start_relay_server(opts: RelayOptions) -> Result<RunningRelay> {
             get(r_get_endpoint)
                 .patch(r_update_endpoint)
                 .delete(r_delete_endpoint),
+        )
+        .route(
+            "/v1/thread-views/{owner}/{slug}",
+            get(r_thread_view).put(r_publish_thread_views),
         )
         .route("/v1/messages", post(r_send_message))
         .route("/v1/messages/{id}/reply", post(r_reply_message))
@@ -905,6 +912,56 @@ async fn r_advertise_endpoint(
     Ok(Json(json!({ "endpoint": ep })))
 }
 
+async fn r_publish_thread_views(
+    State(st): State<Arc<RelayState>>,
+    headers: HeaderMap,
+    AxumPath((owner, slug)): AxumPath<(String, String)>,
+    Json(input): Json<PublishThreadViews>,
+) -> Result<StatusCode, RelayErr> {
+    let user = st.authenticate(&headers)?;
+    if owner != user.handle {
+        return Err(RelayErr::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "You do not own this endpoint",
+        ));
+    }
+    let endpoint = st.get_endpoint(&format!("{owner}/{slug}")).ok_or_else(|| {
+        RelayErr::new(
+            StatusCode::NOT_FOUND,
+            "endpoint_not_found",
+            "Endpoint not found",
+        )
+    })?;
+    if input.grants.iter().any(|grant| grant.peer_id.is_some()) {
+        return Err(RelayErr::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_view",
+            "Use the authenticated relay identity for this endpoint",
+        ));
+    }
+    st.thread_views
+        .publish(&endpoint, input)
+        .map_err(|error| RelayErr::new(StatusCode::BAD_REQUEST, "invalid_view", error))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn r_thread_view(
+    State(st): State<Arc<RelayState>>,
+    headers: HeaderMap,
+    AxumPath((owner, slug)): AxumPath<(String, String)>,
+    Query(query): Query<ThreadViewQuery>,
+) -> Result<Json<ThreadView>, RelayErr> {
+    let user = st.authenticate(&headers)?;
+    let view =
+        st.get_endpoint(&format!("{owner}/{slug}"))
+            .map_or(ThreadView::Unavailable, |endpoint| {
+                st.thread_views
+                    .read(&endpoint, &user.handle, None, query.after.as_deref())
+            });
+    Ok(Json(view))
+}
+
 async fn r_get_endpoint(
     State(st): State<Arc<RelayState>>,
     headers: HeaderMap,
@@ -1010,6 +1067,7 @@ async fn r_delete_endpoint(
     }
     let db = st.db.lock().unwrap();
     let _ = db.execute("DELETE FROM endpoints WHERE id = ?1", params![&id]);
+    st.thread_views.remove(&id);
     Ok(Json(json!({ "ok": true })))
 }
 

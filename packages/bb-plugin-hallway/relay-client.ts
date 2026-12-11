@@ -1,3 +1,4 @@
+import { threadViewSchema, type ThreadSnapshot, type ThreadView } from "./thread-view.js";
 export type EndpointStatus = "working" | "idle" | "waiting-on-human" | "offline";
 export type EndpointPresence = "online" | "machine-offline";
 export type EndpointMode = "ask-only" | "collaborate";
@@ -160,13 +161,35 @@ export class RelayHttpClient {
         typeof (parsed as { error?: { message?: unknown } }).error?.message === "string"
           ? String((parsed as { error: { message: string } }).error.message)
           : `HTTP ${res.status}: ${text || res.statusText}`;
-      throw new Error(msg);
+      throw Object.assign(new Error(msg), { status: res.status });
     }
     return parsed as T;
   }
 
   whoami(signal?: AbortSignal): Promise<RelayUserInfo> {
     return this.request("GET", "/v1/whoami", undefined, signal);
+  }
+
+  async threadView(endpointId: string, after?: string, signal?: AbortSignal): Promise<ThreadView> {
+    const { owner, slug } = parseEndpoint(endpointId);
+    const query = after ? `?${new URLSearchParams({ after })}` : "";
+    try {
+      return threadViewSchema.parse(await this.request(
+        "GET", `/v1/thread-views/${encodeURIComponent(owner)}/${encodeURIComponent(slug)}${query}`, undefined, signal,
+      ));
+    } catch (error) {
+      if (error instanceof Error && "status" in error && error.status === 404) return { state: "unavailable" };
+      throw error;
+    }
+  }
+
+  async publishThreadViews(
+    endpointId: string,
+    grants: { recipient: string; peerId: string | null; snapshot: ThreadSnapshot }[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const { owner, slug } = parseEndpoint(endpointId);
+    await this.request("PUT", `/v1/thread-views/${encodeURIComponent(owner)}/${encodeURIComponent(slug)}`, { grants }, signal);
   }
 
   async listEndpoints(

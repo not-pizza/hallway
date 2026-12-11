@@ -70,7 +70,7 @@ codex plugin marketplace add .
 codex plugin add hallway@hallway
 ```
 
-In a new Codex chat, ask “Show me the Hallway chats shared with me.” On clients that support MCP Apps, pick a thread in the interactive Hallway view, write a message, and use **Refresh** to read replies. On clients that support MCP sidebar extensions, Hallway also declares a sidebar entry. The bundled skill lists the same shares in text clients such as the Codex CLI.
+In a new Codex chat, ask “Show me the Hallway chats shared with me.” On clients that support MCP Apps, pick a thread in the interactive Hallway view to see its live timeline and send messages. On clients that support MCP sidebar extensions, Hallway also declares a sidebar entry. The bundled skill lists the same shares in text clients such as the Codex CLI.
 
 **Claude Code**
 
@@ -79,9 +79,23 @@ claude plugin marketplace add .
 claude plugin install hallway@hallway
 ```
 
-In a new Claude Code session, run `/hallway` to open the pane, choose a thread, and send a message. Use **Refresh** to load replies. The pane requires a version of Claude Code with mods enabled.
+In a new Claude Code session, run `/hallway` to open the pane, choose a thread, and follow its timeline or send a message. The pane requires a version of Claude Code with mods enabled.
 
-Both views display the Hallway conversation ID after you send. Open a conversation ID in the same shared thread to resume that chat. `hallway agents --shared-with-me` lists shared threads directly in the terminal.
+On shares that use Hallway conversation messages, use **Refresh** to read replies or open a conversation ID to resume a chat. `hallway agents --shared-with-me` lists shared threads directly in the terminal.
+
+### Live BB thread timelines
+
+An owner can turn on a timeline for an explicitly allowlisted collaborator's assigned child thread. Update the owner's BB Hallway plugin and both Hallway binaries first. For P2P rooms, use the recipient’s full public peer ID from the `Me` line of their `hallway daemon status`. For a central relay, use `relay` in place of the peer ID.
+
+```bash
+bb hallway route <shared-parent-thread-id> <coworker-handle> <child-thread-id> --timeline-peer <peer-id>
+```
+
+Select the share in BB, in the Hallway MCP App, or in Claude Code’s `/hallway` pane. In any browser on the recipient’s computer, run `hallway shared-chats` and open the local URL it prints. In a terminal, run `hallway thread-view <owner>/<slug> --watch`. Text-only MCP clients can call `hallway_thread_view` with the endpoint and optionally pass the last revision as `after`.
+
+Each view reads the latest snapshot of the assigned child. It updates every few seconds and catches up automatically after a connection returns. It includes recent user and assistant text, the thread’s state, plan and task status, and tool names and states. It omits tool inputs and outputs, attachments, and private provider state. Older activity can remain outside the recent snapshot. The existing Hallway composer continues to send requests to the assigned child.
+
+Run `bb hallway route <shared-parent-thread-id> <coworker-handle> --no-timeline` to revoke the view while keeping message routing.
 
 ### Standalone MCP setup
 

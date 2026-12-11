@@ -33,4 +33,6 @@ To remove the thread from the directory, use its **Unshare** action in Hallway o
 
 Turn on **Organize → Rows → Metadata** in the BB thread list to see a **Shared** badge and the Hallway endpoint name beneath each shared thread.
 
-On the recipient’s BB, **Shared with me** opens at the bottom of the regular thread sidebar when a coworker shares a BB thread with their Hallway handle or with everyone (`*`). Select the thread to open its Hallway message composer. The sidebar’s **Shared with me** button reopens the list. Each recipient needs the Hallway BB plugin connected to the same room or relay.
+On the recipient’s BB, **Shared with me** opens at the bottom of the regular thread sidebar when a coworker shares a BB thread with their Hallway handle or with everyone (`*`). Select the thread to open its Hallway message composer and, if enabled, the live timeline of your assigned child. The sidebar’s **Shared with me** button reopens the list. Each recipient needs the Hallway BB plugin connected to the same room or relay.
+
+To opt an assigned collaborator into live timeline access, add their handle explicitly to the parent thread’s collaborate allowlist. Run `bb hallway route <parent-id> <handle> --timeline-peer <peer-id>` using the full peer ID from their `hallway daemon status`. With a central relay, pass `--timeline-peer relay`. Use `--no-timeline` on the same route to turn off the view. See [the cross-client setup](../../README.md#live-bb-thread-timelines).

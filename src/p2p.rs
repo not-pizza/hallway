@@ -39,6 +39,7 @@ use crate::protocol::{
     WaitReplyResponse, WakeupEvent, DEFAULT_ENDPOINT_TTL_MS,
     MAX_MESSAGE_BYTES, VERSION,
 };
+use crate::thread_view::{PublishThreadViews, ThreadView, ThreadViewQuery, ThreadViews};
 
 pub const HALLWAY_ALPN: &[u8] = b"hallway/p2p/1";
 pub const ROOM_INVITE_PREFIX: &str = "hlw_room_";
@@ -197,6 +198,17 @@ enum WireMessage {
     Hello {
         handle: String,
         proof: String,
+        #[serde(default)]
+        thread_views: bool,
+    },
+    ThreadViewRequest {
+        request_id: String,
+        endpoint_id: String,
+        after: Option<String>,
+    },
+    ThreadViewResponse {
+        request_id: String,
+        view: ThreadView,
     },
     PeersSync {
         peers: Vec<KnownPeerGossip>,
@@ -277,6 +289,7 @@ struct ActivePeer {
     handle: String,
     connected_at: i64,
     initiator_is_local: bool,
+    thread_views: bool,
     tx: mpsc::UnboundedSender<WireMessage>,
     conn: iroh::endpoint::Connection,
 }
@@ -319,6 +332,8 @@ struct DirectAddrEntry {
     pinned: bool,
 }
 
+type ThreadViewWaiters = HashMap<String, (String, oneshot::Sender<ThreadView>)>;
+
 struct P2pCore {
     identity: PeerIdentity,
     room_name: String,
@@ -332,6 +347,8 @@ struct P2pCore {
     db: Mutex<SqlConnection>,
     peers: Mutex<HashMap<String, ActivePeer>>,
     direct_addrs: Mutex<HashMap<String, DirectAddrEntry>>,
+    thread_views: ThreadViews,
+    thread_view_waiters: Mutex<ThreadViewWaiters>,
     receipt_waiters: Mutex<HashMap<String, oneshot::Sender<WireMessage>>>,
     events_tx: broadcast::Sender<WakeupEvent>,
     dial_notify: tokio::sync::Notify,
@@ -705,6 +722,41 @@ impl P2pCore {
     fn handle_inbound_wire(&self, peer_id: &str, peer_handle: &str, msg: WireMessage) {
         match msg {
             WireMessage::Hello { .. } => {}
+            WireMessage::ThreadViewRequest {
+                request_id,
+                endpoint_id,
+                after,
+            } => {
+                if request_id.len() > 128 {
+                    return;
+                }
+                let view = self.get_local_endpoint(&endpoint_id).map_or(
+                    ThreadView::Unavailable,
+                    |endpoint| {
+                        self.thread_views.read(
+                            &endpoint,
+                            peer_handle,
+                            Some(peer_id),
+                            after.as_deref(),
+                        )
+                    },
+                );
+                let _ = self.send_to_peer(
+                    peer_id,
+                    WireMessage::ThreadViewResponse { request_id, view },
+                );
+            }
+            WireMessage::ThreadViewResponse { request_id, view } => {
+                let mut waiters = self.thread_view_waiters.lock().unwrap();
+                if waiters
+                    .get(&request_id)
+                    .is_some_and(|(expected, _)| expected == peer_id)
+                {
+                    if let Some((_, tx)) = waiters.remove(&request_id) {
+                        let _ = tx.send(view);
+                    }
+                }
+            }
             WireMessage::PeersSync { peers } => {
                 let mut learned_new = false;
                 for p in peers {
@@ -1534,28 +1586,34 @@ async fn run_peer_connection(
     let hello = WireMessage::Hello {
         handle: core.identity.handle.clone(),
         proof: my_proof,
+        thread_views: true,
     };
     if write_frame(&mut send, &hello).await.is_err() {
         return;
     }
 
-    let remote_handle = match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await {
-        Ok(Ok(Some(WireMessage::Hello { handle, proof }))) => {
-            let expected = compute_room_proof(&core.room_secret, &remote_id, &my_id, &handle);
-            if proof != expected {
-                core.log(&format!(
-                    "[p2p] rejected peer {remote_id_str}: invalid room secret proof"
-                ));
-                conn.close(1u32.into(), b"invalid room secret");
+    let (remote_handle, thread_views) =
+        match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await {
+            Ok(Ok(Some(WireMessage::Hello {
+                handle,
+                proof,
+                thread_views,
+            }))) => {
+                let expected = compute_room_proof(&core.room_secret, &remote_id, &my_id, &handle);
+                if proof != expected {
+                    core.log(&format!(
+                        "[p2p] rejected peer {remote_id_str}: invalid room secret proof"
+                    ));
+                    conn.close(1u32.into(), b"invalid room secret");
+                    return;
+                }
+                (handle, thread_views)
+            }
+            _ => {
+                conn.close(1u32.into(), b"handshake failed");
                 return;
             }
-            handle
-        }
-        _ => {
-            conn.close(1u32.into(), b"handshake failed");
-            return;
-        }
-    };
+        };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<WireMessage>();
     let connected_at = now_ms();
@@ -1580,6 +1638,7 @@ async fn run_peer_connection(
                 handle: remote_handle.clone(),
                 connected_at,
                 initiator_is_local,
+                thread_views,
                 tx: tx.clone(),
                 conn: conn.clone(),
             },
@@ -1933,6 +1992,8 @@ pub async fn start_p2p_node(opts: P2pNodeOptions) -> Result<RunningP2pNode> {
         db: Mutex::new(db),
         peers: Mutex::new(HashMap::new()),
         direct_addrs: Mutex::new(direct_addrs),
+        thread_views: ThreadViews::default(),
+        thread_view_waiters: Mutex::new(HashMap::new()),
         receipt_waiters: Mutex::new(HashMap::new()),
         events_tx,
         dial_notify: tokio::sync::Notify::new(),
@@ -2105,6 +2166,10 @@ pub async fn start_p2p_node(opts: P2pNodeOptions) -> Result<RunningP2pNode> {
             get(http_get_endpoint)
                 .patch(http_update_endpoint)
                 .delete(http_delete_endpoint),
+        )
+        .route(
+            "/v1/thread-views/{owner}/{slug}",
+            get(http_thread_view).put(http_publish_thread_views),
         )
         .route("/v1/messages", post(http_send_message))
         .route("/v1/messages/{id}/reply", post(http_reply_message))
@@ -2339,6 +2404,111 @@ async fn http_advertise_endpoint(
     Ok(Json(json!({ "endpoint": ep })))
 }
 
+fn check_thread_view_auth(core: &P2pCore, headers: &HeaderMap) -> Result<(), ApiErr> {
+    if core.local_token.is_none() {
+        return Err(ApiErr::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Thread views require a protected local daemon",
+        ));
+    }
+    check_local_auth(core, headers)
+}
+
+async fn http_publish_thread_views(
+    State(core): State<Arc<P2pCore>>,
+    headers: HeaderMap,
+    AxumPath((owner, slug)): AxumPath<(String, String)>,
+    Json(input): Json<PublishThreadViews>,
+) -> Result<StatusCode, ApiErr> {
+    check_thread_view_auth(&core, &headers)?;
+    let endpoint = core
+        .get_local_endpoint(&format!("{owner}/{slug}"))
+        .ok_or_else(|| {
+            ApiErr::new(
+                StatusCode::NOT_FOUND,
+                "endpoint_not_found",
+                "Local endpoint not found",
+            )
+        })?;
+    if input.grants.iter().any(|grant| {
+        grant
+            .peer_id
+            .as_deref()
+            .and_then(|id| id.parse::<iroh::EndpointId>().ok())
+            .is_none()
+    }) {
+        return Err(ApiErr::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_view",
+            "Peer key required for timeline sharing",
+        ));
+    }
+    core.thread_views
+        .publish(&endpoint, input)
+        .map_err(|error| ApiErr::new(StatusCode::BAD_REQUEST, "invalid_view", error))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn http_thread_view(
+    State(core): State<Arc<P2pCore>>,
+    headers: HeaderMap,
+    AxumPath((owner, slug)): AxumPath<(String, String)>,
+    Query(query): Query<ThreadViewQuery>,
+) -> Result<Json<ThreadView>, ApiErr> {
+    check_thread_view_auth(&core, &headers)?;
+    let endpoint_id = format!("{owner}/{slug}");
+    let Some((endpoint, peer_id)) = core.get_remote_endpoint_with_peer(&endpoint_id) else {
+        return Ok(Json(ThreadView::Unavailable));
+    };
+    if !crate::thread_view::can_read(&endpoint, &core.identity.handle) {
+        return Ok(Json(ThreadView::Unavailable));
+    }
+    let supports_views = core
+        .peers
+        .lock()
+        .unwrap()
+        .get(&peer_id)
+        .map(|peer| peer.thread_views);
+    match supports_views {
+        None => return Ok(Json(ThreadView::Offline)),
+        Some(false) => return Ok(Json(ThreadView::Unavailable)),
+        Some(true) => {}
+    }
+
+    let request_id = gen_id("view");
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut waiters = core.thread_view_waiters.lock().unwrap();
+        if waiters.len() >= 64 {
+            return Ok(Json(ThreadView::Offline));
+        }
+        waiters.insert(request_id.clone(), (peer_id.clone(), tx));
+    }
+    // Keep cleanup alive even if the local HTTP client cancels the request.
+    let waiter = tokio::spawn(async move {
+        let sent = core.send_to_peer(
+            &peer_id,
+            WireMessage::ThreadViewRequest {
+                request_id: request_id.clone(),
+                endpoint_id,
+                after: query.after.filter(|value| value.len() <= 128),
+            },
+        );
+        let view = if sent {
+            tokio::time::timeout(Duration::from_secs(4), rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        core.thread_view_waiters.lock().unwrap().remove(&request_id);
+        view.unwrap_or(ThreadView::Offline)
+    });
+    Ok(Json(waiter.await.unwrap_or(ThreadView::Offline)))
+}
+
 async fn http_get_endpoint(
     State(core): State<Arc<P2pCore>>,
     headers: HeaderMap,
@@ -2466,6 +2636,7 @@ async fn http_delete_endpoint(
             json!({}),
         );
     }
+    core.thread_views.remove(&id);
     core.sync_endpoints_to_peers(None);
     let _ = core.events_tx.send(WakeupEvent {
         event_type: "endpoint.updated".to_string(),

@@ -19,6 +19,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import "./shared-thread.css";
+import type { ThreadSnapshot } from "./thread-view.js";
 import { sharedWithMeContract } from "./shared-with-me.js";
 import type {
   CandidateThread,
@@ -1274,6 +1275,79 @@ function SharedThreadWorkspace({
 /*  Route 3 & 4: Coworker Endpoint Detail & Approvals                         */
 /* -------------------------------------------------------------------------- */
 
+function PeerTimeline({ endpointId }: { endpointId: string }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const rpcRef = useRef(rpc);
+  rpcRef.current = rpc;
+  const [snapshot, setSnapshot] = useState<ThreadSnapshot | null>(null);
+  const [state, setState] = useState("loading");
+
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let revision: string | undefined;
+    async function poll() {
+      try {
+        const view = await rpcRef.current.call("thread_view", { endpointId, after: revision });
+        if (stopped) return;
+        if (view.state === "snapshot") {
+          revision = view.snapshot.revision;
+          setSnapshot(view.snapshot);
+        } else if (view.state === "unavailable") {
+          revision = undefined;
+          setSnapshot(null);
+        }
+        setState(view.state);
+      } catch {
+        if (!stopped) setState("offline");
+      } finally {
+        if (!stopped) timer = setTimeout(() => void poll(), 2_000);
+      }
+    }
+    void poll();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [endpointId]);
+
+  if (state === "unavailable") return null;
+  return (
+    <section className="mt-4 space-y-3 border-t border-border pt-4" aria-label="Shared thread timeline">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold">{snapshot?.title ?? "Thread timeline"}</h3>
+        <span className="text-xs text-muted-foreground" role="status">
+          {state === "offline" ? "Offline · reconnecting" : snapshot ? snapshot.status : "Loading…"}
+          {snapshot?.planMode ? " · Plan mode" : ""}
+        </span>
+      </div>
+      {snapshot?.tasks.length ? (
+        <ul className="list-disc space-y-1 pl-5 text-xs">
+          {snapshot.tasks.map((task, index) => (
+            <li key={index}>{task.text} <span className="text-muted-foreground">· {task.status.replaceAll("_", " ")}</span></li>
+          ))}
+        </ul>
+      ) : null}
+      {snapshot?.truncated && <p className="text-xs text-muted-foreground">Showing recent activity.</p>}
+      {snapshot && (
+        <ol className="max-h-[50vh] space-y-2 overflow-y-auto text-xs">
+          {snapshot.rows.map((row) => (
+            <li key={row.id} className="break-words rounded-md border border-border p-2">
+              {row.kind === "message" ? (
+                <>
+                  <div className="font-medium capitalize">{row.role}</div>
+                  <div className="whitespace-pre-wrap">{row.text}</div>
+                </>
+              ) : <span className="text-muted-foreground">{row.label} · {row.status}</span>}
+            </li>
+          ))}
+          {!snapshot.rows.length && <li className="text-muted-foreground">No activity yet.</li>}
+        </ol>
+      )}
+    </section>
+  );
+}
+
 function PeerView({
   endpointId,
   state,
@@ -1343,6 +1417,8 @@ function PeerView({
           {ep.agentKind}
           {ep.machine ? ` · ${ep.machine}` : ""} · last seen {formatRelative(ep.lastSeenAt)}
         </div>
+
+        {ep.mode === "collaborate" && <PeerTimeline key={ep.id} endpointId={ep.id} />}
 
         <form onSubmit={(e) => void handleSend(e)} className="mt-4 space-y-2 border-t border-border pt-4">
           <label className="block text-xs font-medium text-muted-foreground">

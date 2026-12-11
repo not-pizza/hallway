@@ -15,7 +15,7 @@ use hallway::config::{
     load_config, load_daemon_state, load_identity, load_or_create_identity, save_config,
     save_daemon_state, DaemonRuntimeState, HallwayP2pConfig, DEFAULT_P2P_PORT,
 };
-use hallway::mcp::{run_mcp_server, McpServerOptions};
+use hallway::mcp::{run_mcp_server, run_shared_chats_browser, McpServerOptions};
 use hallway::mcp_config::{render_mcp_config, McpConfigOptions};
 use hallway::p2p::{
     create_room_invite_with_policy, encode_room_invite, parse_room_invite, start_p2p_node,
@@ -159,6 +159,18 @@ enum Commands {
     },
     /// Reject a pending message
     Reject { message_id: String },
+    /// View and message shared threads in a local browser
+    SharedChats,
+    /// Read the live timeline of your assigned Hallway thread
+    ThreadView {
+        endpoint: String,
+        /// Skip the snapshot when this revision is still current
+        #[arg(long)]
+        after: Option<String>,
+        /// Keep watching and recover on reconnect
+        #[arg(long)]
+        watch: bool,
+    },
     /// Inspect a conversation
     Conv { conversation_id: String },
     /// Show recent audit log entries
@@ -1322,6 +1334,92 @@ async fn run() -> Result<()> {
         Commands::Reject { message_id } => {
             let m = client.reject_message(&message_id).await?;
             println!("Rejected {}", m.id);
+        }
+
+        Commands::SharedChats => run_shared_chats_browser(client).await?,
+
+        Commands::ThreadView {
+            endpoint,
+            after,
+            watch,
+        } => {
+            use hallway::thread_view::{ThreadRow, ThreadView};
+            let mut revision = after;
+            let mut previous_state = "";
+            loop {
+                let view = match client.thread_view(&endpoint, revision.as_deref()).await {
+                    Ok(view) => view,
+                    Err(_) if watch => ThreadView::Offline,
+                    Err(error) => return Err(error.into()),
+                };
+                match &view {
+                    ThreadView::Snapshot { snapshot } => revision = Some(snapshot.revision.clone()),
+                    ThreadView::Unavailable => revision = None,
+                    _ => {}
+                }
+                let state = match &view {
+                    ThreadView::Snapshot { .. } | ThreadView::Unchanged => "connected",
+                    ThreadView::Unavailable => "unavailable",
+                    ThreadView::Offline => "offline",
+                };
+                if !watch || matches!(&view, ThreadView::Snapshot { .. }) || state != previous_state
+                {
+                    if cli.json {
+                        println!("{}", serde_json::to_string(&view)?);
+                    } else {
+                        let display = |value: &str| -> String {
+                            value
+                                .chars()
+                                .filter(|c| !c.is_control() || matches!(*c, '\n' | '\t'))
+                                .collect()
+                        };
+                        match view {
+                            ThreadView::Unavailable => {
+                                println!("No live timeline is shared for {}.", display(&endpoint))
+                            }
+                            ThreadView::Offline => println!("Timeline offline."),
+                            ThreadView::Unchanged => println!("Timeline unchanged."),
+                            ThreadView::Snapshot { snapshot } => {
+                                println!(
+                                    "{} · {}{}",
+                                    display(&snapshot.title),
+                                    display(&snapshot.status),
+                                    if snapshot.plan_mode {
+                                        " · Plan mode"
+                                    } else {
+                                        ""
+                                    }
+                                );
+                                if snapshot.truncated {
+                                    println!("Showing recent activity.");
+                                }
+                                for row in snapshot.rows {
+                                    match row {
+                                        ThreadRow::Message { role, text, .. } => {
+                                            println!("[{}] {}", display(&role), display(&text))
+                                        }
+                                        ThreadRow::Activity { label, status, .. } => {
+                                            println!("  {} · {}", display(&label), display(&status))
+                                        }
+                                    }
+                                }
+                                for task in snapshot.tasks {
+                                    println!(
+                                        "  [{}] {}",
+                                        display(&task.status),
+                                        display(&task.text)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                previous_state = state;
+                if !watch {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
         }
 
         Commands::Conv { conversation_id } => {

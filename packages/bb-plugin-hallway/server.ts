@@ -19,6 +19,9 @@ import {
   type RelayUserInfo,
 } from "./relay-client.js";
 
+import { projectTimeline } from "./thread-view-source.js";
+import { threadViewSchema } from "./thread-view.js";
+
 export const HALLWAY_CHANGED = "hallway-changed";
 
 const modeSchema = z.enum(["ask-only", "collaborate"]);
@@ -140,6 +143,10 @@ export type CandidateThread = z.infer<typeof candidateThreadSchema>;
 
 export const rpcContract = defineRpcContract({
   ...sharedWithMeContract,
+  thread_view: {
+    input: z.object({ endpointId: z.string().min(3), after: z.string().max(128).optional() }),
+    output: threadViewSchema,
+  },
   state: {
     input: z.null(),
     output: stateResponseSchema,
@@ -346,6 +353,7 @@ export default async function plugin(bb: BbPluginApi) {
     )`,
     `CREATE TRIGGER unshare_collaborator_threads AFTER DELETE ON shared_threads
      BEGIN DELETE FROM collaborator_threads WHERE parent_id = OLD.thread_id; END`,
+    `ALTER TABLE collaborator_threads ADD COLUMN timeline_peer TEXT`,
   ]);
   db.exec(`CREATE TABLE IF NOT EXISTS pending_replies (
     message_id TEXT PRIMARY KEY,
@@ -784,8 +792,71 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  function timelineRoutes(parentId: string) {
+    return db.prepare(
+      `SELECT handle, child_id AS threadId, timeline_peer AS peer
+       FROM collaborator_threads WHERE parent_id = ? AND timeline_peer IS NOT NULL ORDER BY handle`,
+    ).all(parentId) as { handle: string; threadId: string; peer: string }[];
+  }
+
+  // Serialize writes so a route change can invalidate any snapshot from a previous refresh.
+  let publishTail: Promise<void> = Promise.resolve();
+  const publishedEndpoints = new Set<string>();
+  function refreshThreadViews(signal: AbortSignal, endpointId?: string): Promise<void> {
+    const refresh = publishTail.then(async () => {
+      const rows = listSharedRows().filter((row) => !endpointId || row.endpoint_id === endpointId);
+      for (const row of rows) {
+        if (signal.aborted) return;
+        const routes = timelineRoutes(row.thread_id);
+        if (!routes.length && !publishedEndpoints.has(row.endpoint_id)) continue;
+        const allowed = new Set<string>(JSON.parse(row.allowlist_json));
+        const grants = await Promise.all(routes
+          .filter(({ handle }) => row.mode === "collaborate" && allowed.has(handle))
+          .map(async ({ handle, threadId, peer }) => {
+            try {
+              const [thread, timeline] = await Promise.all([
+                bb.sdk.threads.get({ threadId, signal }),
+                bb.sdk.threads.timeline({ threadId, signal, segmentLimit: "30", includeNestedRows: "true" }),
+              ]);
+              if (thread.archivedAt || thread.deletedAt ||
+                  (thread.parentThreadId !== row.thread_id && thread.sourceThreadId !== row.thread_id)) return null;
+              return { recipient: handle, peerId: peer === "relay" ? null : peer, snapshot: projectTimeline(thread, timeline) };
+            } catch {
+              return null;
+            }
+          }));
+        if (signal.aborted) return;
+        try {
+          await relay.publishThreadViews(row.endpoint_id, grants.filter((grant) => grant !== null), signal);
+          if (grants.some((grant) => grant !== null)) publishedEndpoints.add(row.endpoint_id);
+          else publishedEndpoints.delete(row.endpoint_id);
+        } catch (error) {
+          if (!signal.aborted) bb.log.debug(`Hallway timeline publication failed for ${row.endpoint_id}: ${String(error)}`);
+        }
+      }
+      for (const id of publishedEndpoints) {
+        if (!getSharedByEndpoint(id)) publishedEndpoints.delete(id);
+      }
+    });
+    publishTail = refresh.catch(() => {});
+    return refresh;
+  }
+
+  bb.background.service("hallway-thread-views", {
+    async start(signal) {
+      while (!signal.aborted) {
+        await refreshThreadViews(AbortSignal.any([signal, AbortSignal.timeout(5_000)])).catch(() => {});
+        await sleepAbortable(2_000, signal);
+      }
+    },
+  });
+
   // Register RPC handlers for the BB visual UI (app.tsx)
   bb.rpc.register(rpcContract, {
+    thread_view({ endpointId, after }, ctx) {
+      return relay.threadView(endpointId, after, ctx.experimental_signal);
+    },
+
     async shared_with_me(_input, ctx) {
       const [me, endpoints] = await Promise.all([
         relay.whoami(ctx.experimental_signal),
@@ -1449,24 +1520,51 @@ export default async function plugin(bb: BbPluginApi) {
             { name: "handle", description: "Verified Hallway sender handle", required: true },
             { name: "child", description: "Destination child thread ID", required: false },
           ],
-          options: { clear: { type: "boolean", description: "Remove this collaborator's assignment" } },
+          options: {
+            clear: { type: "boolean", description: "Remove this collaborator's assignment" },
+            "timeline-peer": { type: "string", description: "Enable the child timeline for this Hallway P2P device key, or use relay for an authenticated central relay user" },
+            "no-timeline": { type: "boolean", description: "Revoke timeline access and keep message routing" },
+          },
           async run(input, ctx) {
             const { parent, child } = input.positionals;
             const handle = input.positionals.handle.trim().toLowerCase();
             if (!handle || handle === "*") throw new Error("Specify one Hallway handle.");
-            if (child && input.options.clear) throw new Error("Choose a child or --clear.");
+            const peer = input.options["timeline-peer"]?.trim().toLowerCase();
+            const noTimeline = input.options["no-timeline"];
+            if (input.options.clear && (child || peer !== undefined || noTimeline)) throw new Error("Use --clear on its own.");
+            if (peer !== undefined && noTimeline) throw new Error("Choose whether to share or revoke the timeline.");
+            const shared = getSharedByThread(parent);
+            if (peer !== undefined) {
+              if (peer !== "relay" && !/^[a-f0-9]{64}$/.test(peer)) throw new Error("Enter the coworker's full Hallway peer ID.");
+              if (shared?.mode !== "collaborate" || !(JSON.parse(shared.allowlist_json) as string[]).includes(handle)) {
+                throw new Error("Add this handle explicitly to the shared thread's collaborate allowlist first.");
+              }
+            }
             if (child) {
               const t = await bb.sdk.threads.get({ threadId: child, signal: ctx.signal });
               if (t.archivedAt || t.deletedAt || (t.parentThreadId !== parent && t.sourceThreadId !== parent)) {
                 throw new Error("Choose a live child or fork of this coordinator.");
               }
               db.prepare(`INSERT INTO collaborator_threads (parent_id, handle, child_id) VALUES (?, ?, ?)
-                ON CONFLICT(parent_id, handle) DO UPDATE SET child_id = excluded.child_id`).run(parent, handle, child);
+                ON CONFLICT(parent_id, handle) DO UPDATE SET
+                  timeline_peer = CASE WHEN child_id = excluded.child_id THEN timeline_peer ELSE NULL END,
+                  child_id = excluded.child_id`).run(parent, handle, child);
             } else if (input.options.clear) {
               db.prepare(`DELETE FROM collaborator_threads WHERE parent_id = ? AND handle = ?`).run(parent, handle);
             }
             const assigned = collaboratorThreads(parent).find((c) => c.handle === handle);
-            if (child || input.options.clear) notifyUi("collaborator-route");
+            if (peer !== undefined || noTimeline) {
+              if (!assigned) throw new Error("Assign a child thread to this collaborator first.");
+              db.prepare(`UPDATE collaborator_threads SET timeline_peer = ? WHERE parent_id = ? AND handle = ?`)
+                .run(peer ?? null, parent, handle);
+            }
+            if (child || input.options.clear || peer !== undefined || noTimeline) {
+              if (shared) {
+                const timeout = AbortSignal.timeout(7_000);
+                await refreshThreadViews(ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout, shared.endpoint_id);
+              }
+              notifyUi("collaborator-route");
+            }
             return { exitCode: 0, stdout: `${handle} → ${assigned?.threadId ?? parent}` };
           },
         }),

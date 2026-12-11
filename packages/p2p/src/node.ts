@@ -437,6 +437,25 @@ export async function startP2pNode(options: HallwayP2pNodeOptions): Promise<Runn
       detail_json TEXT NOT NULL DEFAULT '{}',
       created_at INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_audit_message ON audit(message_id);
+    UPDATE messages SET state = 'delivered'
+    WHERE state = 'queued' AND updated_at > created_at
+      AND EXISTS (SELECT 1 FROM audit WHERE message_id = messages.id AND event_type = 'message.sent_p2p')
+      AND NOT EXISTS (SELECT 1 FROM outbox WHERE message_id = messages.id);
+    CREATE TABLE IF NOT EXISTS receipt_outbox (
+      message_id TEXT PRIMARY KEY,
+      peer_id TEXT NOT NULL,
+      state TEXT NOT NULL
+    );
+    CREATE TRIGGER IF NOT EXISTS enqueue_receipt AFTER UPDATE OF state ON messages
+    WHEN NEW.state != OLD.state AND NEW.state IN ('queued', 'acked', 'rejected')
+    BEGIN
+      INSERT OR REPLACE INTO receipt_outbox (message_id, peer_id, state)
+      SELECT NEW.id, json_extract(detail_json, '$.p2pPeerId'), NEW.state
+      FROM audit WHERE message_id = NEW.id
+        AND event_type IN ('message.queued', 'message.pending-approval')
+        AND json_extract(detail_json, '$.p2pPeerId') IS NOT NULL;
+    END;
   `);
 
   const hub = new LocalEventHub();
@@ -624,6 +643,25 @@ export async function startP2pNode(options: HallwayP2pNodeOptions): Promise<Runn
     }
   };
 
+  const flushReceipts = (peerId: string | null, messageId: string | null) => {
+    const rows = db.prepare(
+      `SELECT r.peer_id, r.message_id, r.state, m.conversation_id FROM receipt_outbox r
+       JOIN messages m ON m.id = r.message_id
+       WHERE (? IS NULL OR r.peer_id = ?) AND (? IS NULL OR r.message_id = ?)`,
+    ).all(peerId, peerId, messageId, messageId) as unknown as {
+      peer_id: string; message_id: string; conversation_id: string; state: MessageState;
+    }[];
+    for (const row of rows) {
+      if (mesh.sendToPeer(row.peer_id, {
+        type: "message.receipt", messageId: row.message_id,
+        conversationId: row.conversation_id, state: row.state,
+      })) {
+        db.prepare(`DELETE FROM receipt_outbox WHERE message_id = ? AND state = ?`)
+          .run(row.message_id, row.state);
+      }
+    }
+  };
+
   const flushOutboxForPeer = (peer: ConnectedPeer) => {
     const rows = db
       .prepare(`SELECT * FROM outbox WHERE target_user = ? ORDER BY created_at ASC`)
@@ -710,14 +748,17 @@ export async function startP2pNode(options: HallwayP2pNodeOptions): Promise<Runn
     }
 
     if (payload.type === "message.receipt") {
+      const state = payload.state === "queued" ? "delivered" : payload.state ?? "rejected";
+      const updated = db.prepare(
+        `UPDATE messages SET state = ?, updated_at = ?,
+         acked_at = CASE WHEN ? = 'acked' THEN ? ELSE acked_at END
+         WHERE id = ? AND conversation_id = ? AND from_user = ? AND to_user = ?
+         AND state NOT IN ('acked', 'rejected')
+         AND NOT (state = 'delivered' AND ? = 'pending-approval')`,
+      ).run(state, now, state, now, payload.messageId, payload.conversationId,
+        identity.handle, peer.handle, state);
+      if (!updated.changes) return;
       db.prepare(`DELETE FROM outbox WHERE message_id = ?`).run(payload.messageId);
-      if (payload.state) {
-        db.prepare(`UPDATE messages SET state = ?, updated_at = ? WHERE id = ?`).run(
-          payload.state,
-          now,
-          payload.messageId,
-        );
-      }
       if (payload.turnCount !== undefined && payload.turnBudget !== undefined && payload.convState) {
         db.prepare(
           `UPDATE conversations SET turn_count = ?, turn_budget = ?, state = ?, updated_at = ? WHERE id = ?`,
@@ -768,10 +809,7 @@ export async function startP2pNode(options: HallwayP2pNodeOptions): Promise<Runn
           type: "message.receipt",
           messageId: dup.id,
           conversationId: dup.conversation_id,
-          state:
-            dup.state === "pending-approval" || dup.state === "rejected"
-              ? dup.state
-              : "queued",
+          state: dup.state as MessageState,
           turnCount: conv?.turn_count,
           turnBudget: conv?.turn_budget,
           convState: conv?.state as "open" | "budget-exhausted" | "closed" | undefined,
@@ -954,6 +992,7 @@ export async function startP2pNode(options: HallwayP2pNodeOptions): Promise<Runn
     onPeerConnected: (peer) => {
       syncEndpointsToPeers(peer.peerId);
       flushOutboxForPeer(peer);
+      flushReceipts(peer.peerId, null);
     },
     onPeerDisconnected: (peer) => {
       db.prepare(`UPDATE remote_endpoints SET peer_connected = 0 WHERE peer_id = ?`).run(
@@ -1576,6 +1615,7 @@ export async function startP2pNode(options: HallwayP2pNodeOptions): Promise<Runn
           const updated = db
             .prepare(`SELECT * FROM messages WHERE id = ?`)
             .get(messageId) as unknown as MessageRow;
+          flushReceipts(null, messageId);
           sendJson(res, 200, { message: toMessage(updated) });
           return;
         }
@@ -1658,6 +1698,7 @@ export async function startP2pNode(options: HallwayP2pNodeOptions): Promise<Runn
             conversationId: updated.conversation_id,
             messageId: updated.id,
           });
+          flushReceipts(null, messageId);
           sendJson(res, 200, { message: toMessage(updated) });
           return;
         }
@@ -1684,6 +1725,7 @@ export async function startP2pNode(options: HallwayP2pNodeOptions): Promise<Runn
           const updated = db
             .prepare(`SELECT * FROM messages WHERE id = ?`)
             .get(messageId) as unknown as MessageRow;
+          flushReceipts(null, messageId);
           sendJson(res, 200, { message: toMessage(updated) });
           return;
         }
@@ -1802,8 +1844,9 @@ export async function startP2pNode(options: HallwayP2pNodeOptions): Promise<Runn
 
         if (sub === "wait" && method === "GET") {
           const afterSeq = Number(parsedUrl.searchParams.get("after_seq") ?? "0") || 0;
+          const replyTo = parsedUrl.searchParams.get("reply_to") || undefined;
           const timeoutMs = Math.min(
-            Math.max(Number(parsedUrl.searchParams.get("timeout_ms") ?? "30000") || 30_000, 0),
+            Math.max(Number(parsedUrl.searchParams.get("timeout_ms") ?? "30000") || 0, 0),
             60_000,
           );
           const deadline = Date.now() + timeoutMs;
@@ -1816,6 +1859,7 @@ export async function startP2pNode(options: HallwayP2pNodeOptions): Promise<Runn
               detail.messages.find(
                 (m) =>
                   m.seq > afterSeq &&
+                  (!replyTo || m.replyTo === replyTo) &&
                   m.toUser === identity.handle &&
                   (m.state === "queued" || m.state === "delivered" || m.state === "acked"),
               ) ?? null;

@@ -351,19 +351,30 @@ export class RelayHttpClient {
     return res.message;
   }
 
-  waitForReply(
+  async waitForReply(
     conversationId: string,
-    opts: { afterSeq?: number; timeoutMs?: number; signal?: AbortSignal },
+    opts: { afterSeq?: number; replyTo?: string; timeoutMs?: number; signal?: AbortSignal },
   ): Promise<{ reply: RelayMessage | null; conversation: RelayConversation }> {
-    const params = new URLSearchParams();
-    if (opts.afterSeq !== undefined) params.set("after_seq", String(opts.afterSeq));
-    if (opts.timeoutMs !== undefined) params.set("timeout_ms", String(opts.timeoutMs));
-    return this.request(
-      "GET",
-      `/v1/conversations/${encodeURIComponent(conversationId)}/wait?${params.toString()}`,
-      undefined,
-      opts.signal,
-    );
+    const deadline = Date.now() + (opts.timeoutMs ?? 30_000);
+    let after = opts.afterSeq ?? 0;
+    for (;;) {
+      const params = new URLSearchParams({
+        after_seq: String(after),
+        timeout_ms: String(Math.max(0, deadline - Date.now())),
+      });
+      if (opts.replyTo) params.set("reply_to", opts.replyTo);
+      const result = await this.request<{ reply: RelayMessage | null; conversation: RelayConversation }>(
+        "GET",
+        `/v1/conversations/${encodeURIComponent(conversationId)}/wait?${params}`,
+        undefined,
+        opts.signal,
+      );
+      if (!opts.replyTo || !result.reply || result.reply.replyTo === opts.replyTo) return result;
+      // A pre-filter daemon may return an earlier question's answer. Skip it
+      // only for this wait, leaving it available to its original caller.
+      if (result.reply.seq <= after || Date.now() >= deadline) return { ...result, reply: null };
+      after = result.reply.seq;
+    }
   }
 
   getConversation(conversationId: string, signal?: AbortSignal): Promise<{

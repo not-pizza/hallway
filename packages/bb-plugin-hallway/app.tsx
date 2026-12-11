@@ -25,6 +25,7 @@ import type {
   CandidateThread,
   ForkRecordView,
   HallwayStateResponse,
+  PeerChat,
   SharedThreadView,
   rpcContract,
 } from "./server.js";
@@ -1288,7 +1289,7 @@ function PeerTimeline({ endpointId }: { endpointId: string }) {
     let revision: string | undefined;
     async function poll() {
       try {
-        const view = await rpcRef.current.call("thread_view", { endpointId, after: revision });
+        const view = await rpcRef.current.call("thread_view", { endpointId, ...(revision && { after: revision }) });
         if (stopped) return;
         if (view.state === "snapshot") {
           revision = view.snapshot.revision;
@@ -1348,20 +1349,172 @@ function PeerTimeline({ endpointId }: { endpointId: string }) {
   );
 }
 
-function PeerView({
-  endpointId,
-  state,
-  onRefresh,
-}: {
-  endpointId: string;
-  state: HallwayStateResponse;
-  onRefresh: () => void;
-}) {
-  const rpc = useRpc<typeof rpcContract>();
-  const ep = state.directory.find((d) => d.id === endpointId);
-  const [body, setBody] = useState("");
-  const [sending, setSending] = useState(false);
+// Drafts stay in this window and never leave the client before Send.
+const peerDrafts = new Map<string, string>();
 
+function PeerConversation({ endpointId, scope }: { endpointId: string; scope: string }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const rpcRef = useRef(rpc);
+  rpcRef.current = rpc;
+  const [chat, setChat] = useState<PeerChat | null>(null);
+  const [disconnected, setDisconnected] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [resume, setResume] = useState("");
+  const [draft, setDraft] = useState("");
+  const list = useRef<HTMLOListElement>(null);
+  const follow = useRef(true);
+  const wake = useRef(() => {});
+  const conversationId = chat?.conversationId ?? undefined;
+  const draftKey = scope + "/" + (conversationId ?? "new");
+
+  useEffect(() => {
+    setDraft(peerDrafts.get(draftKey) ?? "");
+    follow.current = true;
+  }, [draftKey]);
+
+  useEffect(() => {
+    let stopped = false;
+    let reading = false;
+    let again = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      if (stopped) return;
+      if (reading) {
+        again = true;
+        return;
+      }
+      clearTimeout(timer);
+      reading = true;
+      let delay = 2000;
+      try {
+        const result = await rpcRef.current.call("peer_chat", { endpointId, ...(conversationId && { conversationId }) });
+        if (stopped) return;
+        setChat(result);
+        setDisconnected(false);
+        // There is no conversation to poll until the first send.
+        if (!result.conversationId) delay = 0;
+      } catch {
+        if (!stopped) setDisconnected(true);
+        delay = 5000;
+      } finally {
+        reading = false;
+        if (!stopped && (again || delay)) timer = setTimeout(poll, again ? 0 : delay);
+        again = false;
+      }
+    }
+    wake.current = () => void poll();
+    void poll();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [endpointId, conversationId]);
+
+  useRealtime("hallway-chat-changed", () => wake.current());
+  useEffect(() => {
+    if (list.current && follow.current) list.current.scrollTop = list.current.scrollHeight;
+  }, [chat]);
+
+  const send = async () => {
+    if (sending || !chat || !draft.trim()) return;
+    setSending(true);
+    try {
+      const result = await rpc.call("send_message", {
+        toEndpoint: endpointId, ...(conversationId && { conversationId }), body: draft.trim(),
+      });
+      peerDrafts.delete(draftKey);
+      setDraft("");
+      follow.current = true;
+      if (conversationId === result.conversationId) wake.current();
+      else setChat({ conversationId: result.conversationId, messages: [] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to send");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const open = async () => {
+    if (sending || !resume.trim()) return;
+    setSending(true);
+    try {
+      const result = await rpc.call("peer_chat", { endpointId, conversationId: resume.trim() });
+      setChat(result);
+      setResume("");
+      setDisconnected(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to open conversation");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <section className="mt-4 space-y-3 border-t border-border pt-4" aria-label="Hallway conversation">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold">Messages</h3>
+        <span role="status" className="text-xs text-muted-foreground">
+          {disconnected ? "Reconnecting…" : !chat ? "Loading…" : conversationId}
+        </span>
+      </div>
+      <ol ref={list} aria-live="polite" className="max-h-80 space-y-3 overflow-y-auto"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          follow.current = el.scrollHeight - el.clientHeight - el.scrollTop < 24;
+        }}>
+        {chat?.messages.map((message) => {
+          const mine = message.toEndpoint === endpointId;
+          const status = {
+            queued: "Queued", delivered: "Delivered", acked: "Acknowledged",
+            "pending-approval": "Awaiting approval", rejected: "Rejected",
+          }[message.state];
+          return (
+            <li key={message.id} className="text-xs">
+              <div className="mb-1 text-muted-foreground">{mine ? `You · ${status}` : message.fromEndpoint}</div>
+              <div className="whitespace-pre-wrap break-words">{message.body}</div>
+            </li>
+          );
+        })}
+      </ol>
+      <form onSubmit={(e) => { e.preventDefault(); void send(); }} className="space-y-2">
+        <textarea
+          aria-label={`Message ${endpointId}`}
+          rows={3}
+          value={draft}
+          disabled={sending || !chat}
+          onChange={(e) => {
+            const value = e.target.value;
+            if (value) peerDrafts.set(draftKey, value);
+            else peerDrafts.delete(draftKey);
+            setDraft(value);
+          }}
+          placeholder={`Message ${endpointId}…`}
+          className="w-full rounded-md border border-border bg-background p-2.5 text-xs text-foreground placeholder:text-muted-foreground"
+        />
+        <div className="flex justify-end">
+          <button type="submit" disabled={sending || !chat || !draft.trim()}
+            className="rounded-md bg-primary px-3.5 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50">
+            Send message
+          </button>
+        </div>
+      </form>
+      <details className="text-xs text-muted-foreground">
+        <summary className="cursor-pointer">Open an earlier conversation</summary>
+        <form className="mt-2 flex gap-2" onSubmit={(e) => { e.preventDefault(); void open(); }}>
+          <input aria-label="Conversation ID" placeholder="conv_…" value={resume}
+            onChange={(e) => setResume(e.target.value)} className="min-w-0 flex-1 rounded border border-border bg-background p-2" />
+          <button type="submit" disabled={sending || !resume.trim()}>Open</button>
+        </form>
+      </details>
+    </section>
+  );
+}
+
+function PeerView({ endpointId, state }: { endpointId: string; state: HallwayStateResponse }) {
+  const ep = state.directory.find((d) => d.id === endpointId);
+  if (!state.relayConnected) {
+    return <div className="p-6 text-xs text-muted-foreground">Reconnecting to Hallway…</div>;
+  }
   if (!ep) {
     return (
       <div className="p-6 text-xs text-muted-foreground">
@@ -1372,28 +1525,7 @@ function PeerView({
 
   const isOffline = ep.presence === "machine-offline";
 
-  const handleSend = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!body.trim()) return;
-    setSending(true);
-    try {
-      const res = await rpc.call("send_message", {
-        toEndpoint: ep.id,
-        body: body.trim(),
-      });
-      toast.success(
-        res.requiresApproval
-          ? `Sent to ${ep.id} (waiting for ${ep.owner}'s approval)`
-          : `Sent to ${ep.id} (${res.conversationId})`,
-      );
-      setBody("");
-      onRefresh();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to send");
-    } finally {
-      setSending(false);
-    }
-  };
+  const scope = JSON.stringify([state.relayUrl, state.me?.handle, ep.id]);
 
   return (
     <div className="mx-auto w-full max-w-2xl space-y-4 p-5">
@@ -1420,27 +1552,7 @@ function PeerView({
 
         {ep.mode === "collaborate" && <PeerTimeline key={ep.id} endpointId={ep.id} />}
 
-        <form onSubmit={(e) => void handleSend(e)} className="mt-4 space-y-2 border-t border-border pt-4">
-          <label className="block text-xs font-medium text-muted-foreground">
-            Send a message to {ep.id}
-          </label>
-          <textarea
-            rows={3}
-            value={body}
-            onChange={(e) => setBody(e.target.value)}
-            placeholder={`Ask ${ep.owner}'s agent a question...`}
-            className="w-full rounded-md border border-border bg-background p-2.5 text-xs text-foreground placeholder:text-muted-foreground"
-          />
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              disabled={sending || !body.trim()}
-              className="rounded-md bg-primary px-3.5 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
-            >
-              {sending ? "Sending..." : "Send message"}
-            </button>
-          </div>
-        </form>
+        <PeerConversation key={scope} scope={scope} endpointId={ep.id} />
       </div>
     </div>
   );
@@ -1576,7 +1688,7 @@ function HallwayDashboard({ subPath }: PluginNavPanelProps) {
         </div>
       ) : route.kind === "peer" ? (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <PeerView key={route.endpointId} endpointId={route.endpointId} state={state} onRefresh={refresh} />
+          <PeerView key={route.endpointId} endpointId={route.endpointId} state={state} />
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">

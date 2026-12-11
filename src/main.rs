@@ -1209,7 +1209,12 @@ async fn run() -> Result<()> {
                 if !res.requires_approval && res.target_presence == EndpointPresence::Online {
                     let secs = wait_sec.clamp(1, 60);
                     let waited = client
-                        .wait_for_reply(&res.conversation.id, res.message.seq, secs * 1000)
+                        .wait_for_reply_to(
+                            &res.conversation.id,
+                            res.message.seq,
+                            Some(&res.message.id),
+                            secs * 1000,
+                        )
                         .await?;
                     if cli.json {
                         println!(

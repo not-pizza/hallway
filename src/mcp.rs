@@ -277,6 +277,7 @@ fn tools_list() -> Value {
                 "properties": {
                     "conversation_id": { "type": "string" },
                     "after_seq": { "type": "number" },
+                    "reply_to": { "type": "string", "description": "The sentMessageId to match when questions overlap." },
                     "timeout_seconds": { "type": "number" }
                 }
             },
@@ -749,7 +750,6 @@ impl McpState {
         let hb_ms = self.heartbeat_interval_ms;
 
         tokio::spawn(async move {
-            let mut cursor = 0i64;
             let mut pushed_ids: HashSet<String> = HashSet::new();
             let mut notified_approvals: HashSet<String> = HashSet::new();
             let mut hb = tokio::time::interval(Duration::from_millis(hb_ms.max(1_000)));
@@ -759,17 +759,6 @@ impl McpState {
                 Some(state.client.subscribe_events(Some(ep_id.clone()), cancel.clone()))
             } else {
                 None
-            };
-
-            let drain_once = |state: &Arc<McpState>,
-                              ep_id: &str,
-                              cursor: i64| {
-                let st = state.clone();
-                let ep = ep_id.to_string();
-                async move {
-                    let inbox = st.client.get_inbox(&ep, cursor, false, None, 50).await;
-                    (inbox, ep)
-                }
             };
 
             let push_approval_alert = |state: &Arc<McpState>, msg: &Message| {
@@ -807,8 +796,10 @@ impl McpState {
             loop {
                 if do_drain && enable_channel {
                     do_drain = false;
-                    let (res, _) = drain_once(&state, &ep_id, cursor).await;
-                    if let Ok(inbox) = res {
+                    // Approval makes an older sequence visible. The inbox excludes
+                    // acknowledged messages, so a persisted high-water mark is unsafe.
+                    if let Ok(inbox) = state.client.get_inbox(&ep_id, 0, false, None, 50).await {
+                        do_drain = inbox.messages.len() == 50;
                         let mode = state.inner.lock().unwrap().active_mode;
                         for msg in inbox.messages {
                             if cancel.is_cancelled() {
@@ -838,11 +829,13 @@ impl McpState {
                                     }
                                 }));
                             }
-                            if state.client.ack_message(&msg.id).await.is_ok() {
-                                cursor = cursor.max(msg.seq);
-                            } else {
+                            if state.client.ack_message(&msg.id).await.is_err() {
+                                do_drain = false;
                                 break;
                             }
+                        }
+                        if do_drain && !cancel.is_cancelled() {
+                            continue;
                         }
                     }
                 }
@@ -940,6 +933,7 @@ impl McpState {
         &self,
         conv_id: &str,
         after_seq: i64,
+        reply_to: Option<&str>,
         timeout_sec: u64,
         progress_token: Option<&Value>,
         label: &str,
@@ -967,7 +961,9 @@ impl McpState {
             let rem_ms = (deadline - now).as_millis() as u64;
             let chunk_ms = rem_ms.min(RELAY_POLL_CHUNK_MS);
 
-            let wait_fut = self.client.wait_for_reply(conv_id, after_seq, chunk_ms);
+            let wait_fut = self
+                .client
+                .wait_for_reply_to(conv_id, after_seq, reply_to, chunk_ms);
             tokio::pin!(wait_fut);
 
             let chunk_result = loop {
@@ -1007,7 +1003,9 @@ impl McpState {
         if let Some(r) = last_res {
             Ok(r)
         } else {
-            self.client.wait_for_reply(conv_id, after_seq, 0).await
+            self.client
+                .wait_for_reply_to(conv_id, after_seq, reply_to, 0)
+                .await
         }
     }
 
@@ -1278,7 +1276,7 @@ impl McpState {
                 if sent.requires_approval {
                     return tool_ok(json!({
                         "status": "pending_approval",
-                        "note": "Recipient owner must approve this message before delivery. Once approved, call hallway_wait_for_reply with this conversationId and afterSeq.",
+                        "note": "Recipient owner must approve this message before delivery. Once approved, call hallway_wait_for_reply with conversation_id, after_seq and sentMessageId as reply_to.",
                         "conversationId": sent.conversation.id,
                         "sentMessageId": sent.message.id,
                         "afterSeq": sent.message.seq,
@@ -1289,6 +1287,7 @@ impl McpState {
                     .wait_for_reply_chunked(
                         &sent.conversation.id,
                         sent.message.seq,
+                        Some(&sent.message.id),
                         timeout_sec,
                         progress_token,
                         to_ep,
@@ -1312,7 +1311,7 @@ impl McpState {
                 } else {
                     tool_ok(json!({
                         "status": "timed_out",
-                        "note": format!("No reply received within {timeout_sec}s. Call hallway_wait_for_reply later with this conversationId and afterSeq."),
+                        "note": format!("No reply received within {timeout_sec}s. Call hallway_wait_for_reply later with conversation_id, after_seq and sentMessageId as reply_to."),
                         "conversationId": sent.conversation.id,
                         "sentMessageId": sent.message.id,
                         "afterSeq": sent.message.seq,
@@ -1337,6 +1336,7 @@ impl McpState {
                     .wait_for_reply_chunked(
                         conv_id,
                         after_seq,
+                        args.get("reply_to").and_then(Value::as_str),
                         timeout_sec,
                         progress_token,
                         conv_id,

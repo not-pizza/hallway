@@ -5,7 +5,6 @@ import {
   type HallwayClient,
   type Message,
 } from "@hallway/protocol";
-import { loadCursor, saveCursor } from "./config.js";
 
 export type WatchAdapter = "codex" | "exec" | "stdout";
 
@@ -102,11 +101,11 @@ async function deliverWithAdapter(
 }
 
 /**
- * Watch an endpoint's inbox using strictly monotonic cursor polling accelerated
+ * Watch all unacknowledged items, including older approved messages, accelerated
  * by SSE wakeup events, plus periodic heartbeats so machine sleep is detected.
  */
 export async function runWatch(opts: WatchOptions): Promise<void> {
-  let cursor = loadCursor(opts.endpointId);
+  const awaitingAck = new Set<string>();
   let draining = false;
   let dirty = false;
 
@@ -120,21 +119,22 @@ export async function runWatch(opts: WatchOptions): Promise<void> {
       do {
         dirty = false;
         const inbox = await opts.client.getInbox(opts.endpointId, {
-          afterSeq: cursor,
+          afterSeq: 0,
           limit: 50,
         });
+        if (inbox.messages.length === 50) dirty = true;
         for (const msg of inbox.messages) {
           const formatted = formatInboundMessage(msg, { mode: opts.mode });
           try {
-            await deliverWithAdapter(msg, formatted, opts);
+            if (!awaitingAck.has(msg.id)) await deliverWithAdapter(msg, formatted, opts);
+            awaitingAck.add(msg.id);
             await opts.client.ackMessage(msg.id);
-            cursor = Math.max(cursor, msg.seq);
-            saveCursor(opts.endpointId, cursor);
+            awaitingAck.delete(msg.id);
           } catch (err) {
             console.error(
               `[hallway watch] delivery failed for ${msg.id}: ${err instanceof Error ? err.message : String(err)}`,
             );
-            // Stop advancing cursor so failed delivery can be retried
+            dirty = false;
             break;
           }
         }
@@ -164,7 +164,7 @@ export async function runWatch(opts: WatchOptions): Promise<void> {
     },
   });
 
-  // Periodic heartbeat + cursor reconciliation fallback
+  // Periodic heartbeat + inbox reconciliation fallback
   const heartbeatInterval = setInterval(() => {
     void opts.client.heartbeat(opts.endpointId).catch(() => {});
     void drain().catch(() => {});

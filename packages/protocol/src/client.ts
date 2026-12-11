@@ -304,20 +304,30 @@ export class HallwayClient {
     conversationId: string,
     opts?: {
       afterSeq?: number;
+      replyTo?: string;
       timeoutMs?: number;
       signal?: AbortSignal;
     },
   ): Promise<{ reply: Message | null; conversation: Conversation }> {
-    const params = new URLSearchParams();
-    if (opts?.afterSeq !== undefined) params.set("after_seq", String(opts.afterSeq));
-    if (opts?.timeoutMs !== undefined) params.set("timeout_ms", String(opts.timeoutMs));
-    const qs = params.toString();
-    return this.request(
-      "GET",
-      `/v1/conversations/${encodeURIComponent(conversationId)}/wait${qs ? `?${qs}` : ""}`,
-      undefined,
-      opts?.signal,
-    );
+    const deadline = Date.now() + (opts?.timeoutMs ?? 30_000);
+    let after = opts?.afterSeq ?? 0;
+    for (;;) {
+      const params = new URLSearchParams({
+        after_seq: String(after),
+        timeout_ms: String(Math.max(0, deadline - Date.now())),
+      });
+      if (opts?.replyTo) params.set("reply_to", opts.replyTo);
+      const result = await this.request<{ reply: Message | null; conversation: Conversation }>(
+        "GET",
+        `/v1/conversations/${encodeURIComponent(conversationId)}/wait?${params}`,
+        undefined,
+        opts?.signal,
+      );
+      if (!opts?.replyTo || !result.reply || result.reply.replyTo === opts.replyTo) return result;
+      // Compatibility with daemons predating the reply_to filter.
+      if (result.reply.seq <= after || Date.now() >= deadline) return { ...result, reply: null };
+      after = result.reply.seq;
+    }
   }
 
   async extendConversation(

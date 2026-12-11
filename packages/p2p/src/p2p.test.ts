@@ -173,6 +173,22 @@ describe("@hallway/p2p WebRTC mesh & local Hallway daemon", () => {
     assert.equal(bobInboxAfter.messages.length, 1);
     assert.equal(bobInboxAfter.messages[0]!.fromUser, "chris");
 
+    assert.equal(sent.message.state, "delivered");
+    await bob.ackMessage(sent.message.id);
+    await waitUntil(async () => {
+      const detail = await alice.getConversation(sent.conversation.id);
+      return detail.messages[0]?.state === "acked";
+    }, 2000, "acknowledgement reaching Alice");
+    const second = await alice.sendMessage({
+      toEndpoint: "bob/payments", body: "Second question", conversationId: sent.conversation.id,
+    });
+    await bob.replyMessage(sent.message.id, "More on the first");
+    const correct = await bob.replyMessage(second.message.id, "Second answer");
+    const match = await alice.waitForReply(sent.conversation.id, {
+      afterSeq: second.message.seq, replyTo: second.message.id, timeoutMs: 1000,
+    });
+    assert.equal(match.reply?.id, correct.message.id);
+
     // Bob goes offline -> Alice sees bob/payments flip to machine-offline
     await bobNode.close();
     const idx = openNodes.indexOf(bobNode);

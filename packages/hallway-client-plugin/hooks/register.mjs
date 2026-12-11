@@ -15,7 +15,10 @@ let selected = null;
 let messages = [];
 let status = "";
 let busy = false;
-let draft = "";
+const drafts = new Map();
+let chatRevision = 0;
+let chatTimer;
+let chatOffline = false;
 let timeline = null;
 let timelineState = "";
 let timelineTimer;
@@ -39,14 +42,43 @@ async function update($, action) {
 }
 
 async function readChat($) {
-  const id = conversations.get(selected.id);
-  if (id) {
+  const target = selected;
+  const id = target && conversations.get(target.id);
+  if (!id) return;
+  const revision = ++chatRevision;
+  try {
     const detail = await hallway($, ["conv", id]);
+    if (revision !== chatRevision || target !== selected) return;
+    if (detail.conversation.id !== id ||
+        ![detail.conversation.targetEndpoint, detail.conversation.initiatorEndpoint].includes(target.id)) {
+      throw new Error("Conversation does not belong to this thread.");
+    }
     messages = detail.messages;
+    chatOffline = false;
+  } catch {
+    if (revision === chatRevision && target === selected) chatOffline = true;
   }
 }
 
-function resetTimeline() {
+function scheduleChat($) {
+  if (chatTimer || !selected || !conversations.has(selected.id)) return;
+  const target = selected;
+  chatTimer = $.clock.after(chatOffline ? 5_000 : 2_000, async () => {
+    if (selected !== target) return;
+    await readChat($);
+    if (selected === target) {
+      chatTimer = undefined;
+      $.ui.invalidate("ui.render");
+    }
+  });
+}
+
+function resetView() {
+  ++chatRevision;
+  chatTimer?.cancel();
+  chatTimer = undefined;
+  chatOffline = false;
+  messages = [];
   timelineTimer?.cancel();
   timelineTimer = undefined;
   timeline = null;
@@ -97,7 +129,7 @@ export function register(on) {
     await $.ui.open({ id: pane, title: "Hallway", focus: true, closeOnEscape: true });
     await update($, async () => {
       selected = null;
-      resetTimeline();
+      resetView();
       threads = await hallway($, ["agents", "--shared-with-me"]);
     });
     return {};
@@ -127,49 +159,54 @@ export function register(on) {
         children.push(button(thread.id, terminalText(
           `${thread.title || thread.id} · ${thread.id}${thread.presence === "machine-offline" ? " · Offline" : ""}`,
         ), async () => {
-          resetTimeline();
+          resetView();
           selected = { ...thread };
-          messages = [];
-          draft = "";
           await Promise.all([readChat($), readTimeline($)]);
         }));
       }
     } else {
       scheduleTimeline($);
+      scheduleChat($);
       const endpoint = selected.id;
       const conversation = conversations.get(endpoint);
+      const draftKey = conversation || endpoint;
       children.push(button("back", "All chats", async () => {
         selected = null;
-        resetTimeline();
+        resetView();
         threads = await hallway($, ["agents", "--shared-with-me"]);
       }));
-      if (!timeline && conversation) children.push(text(conversation));
-      for (const message of timeline ? [] : messages.slice(-8)) {
+      if (conversation) children.push(text(terminalText(conversation)));
+      if (chatOffline) children.push(text("Reconnecting to conversation…"));
+      for (const message of messages.slice(-8)) {
+        const label = message.toEndpoint !== endpoint ? "" : ({
+          queued: " · Queued", delivered: " · Delivered", acked: " · Acknowledged",
+          "pending-approval": " · Awaiting approval", rejected: " · Rejected",
+        }[message.state] || "");
         children.push(Text({
           key: message.id,
-          maxLines: 5,
-          children: [terminalText(`${message.fromEndpoint}: ${message.body}`)],
+          children: [terminalText(`${message.fromEndpoint}${label}: ${message.body}`)],
         }));
       }
       children.push(Input({
-        key: `message-${endpoint}`,
+        key: `message-${draftKey}`,
         label: "Message",
-        value: draft,
-        onInput: (value) => { draft = value; },
+        value: drafts.get(draftKey) || "",
+        onInput: (value) => { drafts.set(draftKey, value); },
         submitLabel: "Send",
         onSubmit: (value) => update($, async () => {
           const body = value.trim();
           if (!body) return;
           const args = conversation ? ["--conv", conversation] : [];
           const sent = await hallway($, ["send", ...args, endpoint, "--", body]);
+          ++chatRevision;
           conversations.set(endpoint, sent.conversation.id);
-          draft = "";
-          messages = [...messages, sent.message];
-          if (sent.requiresApproval) status = "Waiting for the owner’s approval.";
-          else if (sent.targetPresence === "machine-offline") status = "Queued for delivery.";
+          drafts.delete(draftKey);
+          if (!messages.some((message) => message.id === sent.message.id)) {
+            messages = [...messages, sent.message];
+          }
         }),
       }));
-      if (!timeline) children.push(Input({
+      children.push(Input({
         key: `resume-${endpoint}`,
         label: "Conversation ID",
         value: "",
@@ -182,7 +219,9 @@ export function register(on) {
           if (![detail.conversation.targetEndpoint, detail.conversation.initiatorEndpoint].includes(endpoint)) {
             throw new Error("That conversation belongs to a different Hallway thread.");
           }
+          ++chatRevision;
           conversations.set(endpoint, id);
+          chatOffline = false;
           messages = detail.messages;
         }),
       }));

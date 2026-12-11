@@ -529,6 +529,7 @@ async function main() {
         typeof waitFlag === "string" ? Math.min(Math.max(Number(waitFlag) || 30, 1), 60) : 30;
       const waited = await client.waitForReply(res.conversation.id, {
         afterSeq: res.message.seq,
+        replyTo: res.message.id,
         timeoutMs: waitSec * 1000,
       });
       if (asJson) {

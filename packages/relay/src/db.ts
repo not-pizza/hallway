@@ -1064,12 +1064,14 @@ export class RelayStore {
     user: string,
     conversationId: string,
     afterSeq: number,
+    replyTo?: string,
   ): { reply: Message | null; conversation: Conversation } {
     const detail = this.getConversation(user, conversationId);
     const reply =
       detail.messages.find(
         (m) =>
           m.seq > afterSeq &&
+          (!replyTo || m.replyTo === replyTo) &&
           m.toUser === user &&
           (m.state === "queued" || m.state === "delivered" || m.state === "acked"),
       ) ?? null;

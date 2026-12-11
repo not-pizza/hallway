@@ -401,6 +401,18 @@ async fn iroh_p2p_mesh_discovery_qa_approvals_and_offline_outbox() {
     assert_eq!(reply.from_user, "bob");
     assert_eq!(reply.body, "Port 12111!");
 
+    assert_eq!(sent.message.state, MessageState::Delivered);
+    bob.ack_message(&sent.message.id).await.unwrap();
+    wait_until(
+        2000,
+        "recipient acknowledgement reaching sender",
+        || async {
+            let detail = alice.get_conversation(&sent.conversation.id).await.unwrap();
+            detail.messages[0].state == MessageState::Acked && detail.messages[0].acked_at.is_some()
+        },
+    )
+    .await;
+
     // Chris is not allowlisted -> pending approval
     let chris_sent = chris
         .send_message(&SendMessageInput {
@@ -422,6 +434,18 @@ async fn iroh_p2p_mesh_discovery_qa_approvals_and_offline_outbox() {
         .unwrap();
     assert_eq!(bob_inbox2.messages.len(), 1);
     assert_eq!(bob_inbox2.messages[0].from_user, "chris");
+
+    wait_until(2000, "approval reaching sender", || async {
+        chris
+            .get_conversation(&chris_sent.conversation.id)
+            .await
+            .unwrap()
+            .messages[0]
+            .state
+            == MessageState::Delivered
+    })
+    .await;
+    exercise_overlapping_replies(&alice, &bob, "bob/payments").await;
 
     // Bob opens an ad-hoc conversation and disconnects before Alice replies.
     let alice_endpoint = AdvertiseEndpointInput {
@@ -526,6 +550,7 @@ async fn iroh_p2p_mesh_discovery_qa_approvals_and_offline_outbox() {
         ThreadView::Offline
     ));
 
+    alice.ack_message(&question.message.id).await.unwrap();
     let offline_send = alice
         .send_message(&SendMessageInput {
             to_endpoint: "bob/payments".to_string(),
@@ -537,6 +562,7 @@ async fn iroh_p2p_mesh_discovery_qa_approvals_and_offline_outbox() {
         .await
         .unwrap();
     assert_eq!(offline_send.target_presence, EndpointPresence::MachineOffline);
+    assert_eq!(offline_send.message.state, MessageState::Queued);
     assert_eq!(alice_node.get_status().pending_outbox, 1);
     let late_reply = alice.reply_message(&question.message.id, "Build passed.", None).await.unwrap();
     assert_eq!(late_reply.target_presence, EndpointPresence::MachineOffline);
@@ -593,6 +619,19 @@ async fn iroh_p2p_mesh_discovery_qa_approvals_and_offline_outbox() {
         .await.unwrap().reply.expect("late reply to bob/_adhoc");
     assert_eq!(reply.id, late_reply.message.id);
     assert_eq!(reply.body, "Build passed.");
+    wait_until(
+        2000,
+        "offline receipt reaching reconnected sender",
+        || async {
+            bob2.get_conversation(&question.conversation.id)
+                .await
+                .unwrap()
+                .messages[0]
+                .state
+                == MessageState::Acked
+        },
+    )
+    .await;
 
     bob2.update_endpoint(
         "bob/payments",
@@ -993,6 +1032,8 @@ async fn relay_auth_allowlist_approvals_and_unlimited_turns() {
         .unwrap();
     assert!(!sent.requires_approval);
 
+    exercise_overlapping_replies(&alice, &sam, "sam/auth").await;
+
     // Conversations have no turn limit: keep going well past the old 20-turn cap.
     let mut last = sent.conversation.clone();
     for i in 0..25 {
@@ -1114,4 +1155,57 @@ async fn relay_auth_allowlist_approvals_and_unlimited_turns() {
 
     mcp.close().await;
     relay.close().await;
+}
+
+async fn exercise_overlapping_replies(
+    sender: &HallwayClient,
+    responder: &HallwayClient,
+    target: &str,
+) {
+    let mut question = SendMessageInput {
+        to_endpoint: target.into(),
+        from_endpoint: None,
+        conversation_id: None,
+        reply_to: None,
+        body: "First?".into(),
+    };
+    let first = sender.send_message(&question).await.unwrap();
+    let id = &first.conversation.id;
+    question.conversation_id = Some(id.clone());
+    question.body = "Second?".into();
+    let second = sender.send_message(&question).await.unwrap();
+    let answer = responder
+        .reply_message(&first.message.id, "First!", None)
+        .await
+        .unwrap();
+    let after = second.message.seq;
+    let next = sender
+        .wait_for_reply(id, after, 1000)
+        .await
+        .unwrap()
+        .reply
+        .unwrap();
+    assert_eq!(next.id, answer.message.id);
+    assert!(
+        sender
+            .wait_for_reply_to(id, after, Some(&second.message.id), 25)
+            .await
+            .unwrap()
+            .reply
+            .is_none()
+    );
+    let (wait, responses) = tokio::join!(
+        sender.wait_for_reply_to(id, after, Some(&second.message.id), 1500),
+        async {
+            responder
+                .reply_message(&first.message.id, "Another update", None)
+                .await
+                .unwrap();
+            responder
+                .reply_message(&second.message.id, "Second!", None)
+                .await
+                .unwrap()
+        }
+    );
+    assert_eq!(wait.unwrap().reply.unwrap().id, responses.message.id);
 }

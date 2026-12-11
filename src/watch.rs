@@ -8,7 +8,6 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::HallwayClient;
-use crate::config::{load_cursor, save_cursor};
 use crate::protocol::{format_inbound_message, EndpointMode, Message};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,36 +99,14 @@ async fn deliver(msg: &Message, formatted: &str, opts: &WatchOptions) -> Result<
 }
 
 pub async fn run_watch(opts: WatchOptions, cancel: CancellationToken) -> Result<()> {
-    let mut cursor = load_cursor(&opts.endpoint_id);
     let mut sse_rx = opts
         .client
         .subscribe_events(Some(opts.endpoint_id.clone()), cancel.clone());
     let mut hb = tokio::time::interval(Duration::from_millis(opts.heartbeat_ms.max(5_000)));
 
-    let drain = |cursor: &mut i64| {
-        let client = opts.client.clone();
-        let ep = opts.endpoint_id.clone();
-        let cur = *cursor;
-        async move {
-            client.get_inbox(&ep, cur, false, None, 50).await
-        }
-    };
-
-    // Initial drain
-    if let Ok(inbox) = drain(&mut cursor).await {
-        for msg in inbox.messages {
-            let formatted = format_inbound_message(&msg, opts.mode, None);
-            if deliver(&msg, &formatted, &opts).await.is_ok() {
-                if opts.client.ack_message(&msg.id).await.is_ok() {
-                    cursor = cursor.max(msg.seq);
-                    let _ = save_cursor(&opts.endpoint_id, cursor);
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
+    // Always reconcile the unacknowledged inbox, including older requests
+    // that were approved after a newer message. The first heartbeat is immediate.
+    let mut awaiting_ack: Option<String> = None;
     loop {
         let should_drain = tokio::select! {
             _ = cancel.cancelled() => break,
@@ -148,21 +125,36 @@ pub async fn run_watch(opts: WatchOptions, cancel: CancellationToken) -> Result<
         };
 
         if should_drain {
-            if let Ok(inbox) = drain(&mut cursor).await {
+            while !cancel.is_cancelled() {
+                if let Some(id) = awaiting_ack.take() {
+                    if opts.client.ack_message(&id).await.is_err() {
+                        awaiting_ack = Some(id);
+                        break;
+                    }
+                }
+                let Ok(inbox) = opts
+                    .client
+                    .get_inbox(&opts.endpoint_id, 0, false, None, 50)
+                    .await
+                else {
+                    break;
+                };
+                let full = inbox.messages.len() == 50;
+                let mut failed = false;
                 for msg in inbox.messages {
                     let formatted = format_inbound_message(&msg, opts.mode, None);
-                    match deliver(&msg, &formatted, &opts).await {
-                        Ok(()) => {
-                            if opts.client.ack_message(&msg.id).await.is_ok() {
-                                cursor = cursor.max(msg.seq);
-                                let _ = save_cursor(&opts.endpoint_id, cursor);
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("[hallway watch] delivery failed for {}: {e}", msg.id);
-                            break;
-                        }
+                    if let Err(e) = deliver(&msg, &formatted, &opts).await {
+                        eprintln!("[hallway watch] delivery failed for {}: {e}", msg.id);
+                        failed = true;
+                        break;
                     }
+                    if opts.client.ack_message(&msg.id).await.is_err() {
+                        awaiting_ack = Some(msg.id);
+                        break;
+                    }
+                }
+                if !full || failed || awaiting_ack.is_some() {
+                    break;
                 }
             }
         }

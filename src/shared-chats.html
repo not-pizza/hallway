@@ -16,7 +16,7 @@
     button:hover { background: color-mix(in srgb, currentColor 8%, transparent); }
     button:disabled { opacity: .5; cursor: default; }
     ul { list-style: none; padding: 0; margin: 10px 0; }
-    #threads { display: grid; gap: 6px; }
+    #threads:not([hidden]) { display: grid; gap: 6px; }
     #threads button { width: 100%; text-align: left; }
     small { display: block; opacity: .75; }
     #messages, #timeline { max-height: 300px; overflow-y: auto; }
@@ -37,7 +37,8 @@
     <p id="timeline-status" role="status"></p>
     <ul id="tasks" aria-label="Current plan" hidden></ul>
     <ul id="timeline" aria-label="Thread timeline" hidden></ul>
-    <ul id="messages" aria-label="Hallway conversation"></ul>
+    <p id="chat-status" role="status"></p>
+    <ul id="messages" aria-label="Hallway conversation" aria-live="polite"></ul>
     <form id="compose">
       <textarea id="draft" aria-label="Message" rows="2" placeholder="Message this thread" required></textarea>
       <button type="submit">Send</button>
@@ -55,6 +56,19 @@
   const get = (id) => document.getElementById(id);
   const pending = new Map();
   const chats = new Map();
+  const drafts = new Map();
+  let chatTimer;
+  let chatSelection = 0;
+  let messageRevision = "";
+
+  function draftKey() {
+    return chats.get(endpoint) || endpoint;
+  }
+
+  function saveDraft() {
+    if (get("draft").value) drafts.set(draftKey(), get("draft").value);
+    else drafts.delete(draftKey());
+  }
   let requestId = 0;
   let endpoint = null;
   let busy = false;
@@ -132,13 +146,13 @@
       button.onclick = () => run(async () => {
         endpoint = thread.id;
         get("title").textContent = thread.title || thread.id;
-        get("draft").value = "";
+        get("draft").value = drafts.get(draftKey()) || "";
         get("conversation").value = chats.get(endpoint) || "";
         get("messages").replaceChildren();
         get("threads").hidden = true;
         get("chat").hidden = false;
         startTimeline();
-        await refreshChat();
+        startChat();
       });
       row.append(button);
       return row;
@@ -147,16 +161,23 @@
   }
 
   function showMessages(messages) {
+    const revision = messages.map((m) => m.id + ":" + m.state).join(",");
+    if (revision === messageRevision) return;
+    messageRevision = revision;
     const list = get("messages");
+    const atBottom = !list.children.length || list.scrollHeight - list.scrollTop - list.clientHeight < 24;
     list.replaceChildren(...messages.map((message) => {
       const row = document.createElement("li");
       const sender = document.createElement("small");
-      const queued = message.state === "queued" ? " · Queued" : "";
-      sender.textContent = message.fromEndpoint + queued;
+      const status = {
+        queued: "Queued", delivered: "Delivered", acked: "Acknowledged",
+        "pending-approval": "Awaiting approval", rejected: "Rejected",
+      }[message.state];
+      sender.textContent = message.fromEndpoint + (status && message.toEndpoint === endpoint ? " · " + status : "");
       row.append(sender, document.createTextNode(message.body));
       return row;
     }));
-    list.scrollTop = list.scrollHeight;
+    if (atBottom) list.scrollTop = list.scrollHeight;
   }
 
   function clearTimeline() {
@@ -166,7 +187,6 @@
       get(id).replaceChildren();
       get(id).hidden = true;
     }
-    get("messages").hidden = false;
   }
 
   function showTimeline(snapshot) {
@@ -195,7 +215,6 @@
     }));
     list.hidden = false;
     if (atBottom) list.scrollTop = list.scrollHeight;
-    get("messages").hidden = true;
   }
 
   function startTimeline() {
@@ -237,11 +256,35 @@
     void poll();
   }
 
-  async function refreshChat() {
+  // The activity snapshot and the addressed messages are independent. A
+  // missing grant or slow peer must never stall the local conversation.
+  function startChat(initial) {
+    clearTimeout(chatTimer);
+    const selection = ++chatSelection;
     const id = chats.get(endpoint);
+    get("chat-status").textContent = "";
     if (!id) return;
-    const chat = await call("hallway_get_conversation", { conversation_id: id });
-    showMessages(chat.messages);
+    if (initial) showMessages(initial);
+    async function poll() {
+      let delay = 2000;
+      try {
+        const chat = await call("hallway_get_conversation", { conversation_id: id });
+        if (selection !== chatSelection) return;
+        if (chat.conversation.id !== id ||
+            ![chat.conversation.targetEndpoint, chat.conversation.initiatorEndpoint].includes(endpoint)) {
+          throw new Error("Conversation does not belong to this thread.");
+        }
+        get("chat-status").textContent = "";
+        showMessages(chat.messages);
+      } catch {
+        if (selection === chatSelection) get("chat-status").textContent = "Reconnecting to conversation…";
+        delay = 5000;
+      } finally {
+        if (selection === chatSelection) chatTimer = setTimeout(poll, delay);
+      }
+    }
+    if (initial) chatTimer = setTimeout(poll, 2000);
+    else void poll();
   }
 
   async function run(action) {
@@ -263,12 +306,15 @@
   get("refresh").onclick = () => run(async () => {
     if (endpoint) {
       startTimeline();
-      await refreshChat();
+      startChat();
     }
     else showThreads(await call("hallway_shared_with_me"));
   });
   get("back").onclick = () => run(async () => {
+    saveDraft();
     endpoint = null;
+    messageRevision = "";
+    startChat();
     startTimeline();
     get("chat").hidden = true;
     get("threads").hidden = false;
@@ -284,13 +330,12 @@
         body,
         ...(chats.has(endpoint) && { conversation_id: chats.get(endpoint) }),
       });
+      drafts.delete(draftKey());
       chats.set(endpoint, sent.conversation.id);
       get("conversation").value = sent.conversation.id;
       get("draft").value = "";
-      const notice = sent.requiresApproval ? "Waiting for the owner’s approval."
-        : sent.targetPresence === "machine-offline" ? "Queued for delivery." : "";
-      get("status").textContent = notice;
-      await refreshChat();
+      if (sent.message && !messageRevision) showMessages([sent.message]);
+      startChat();
     });
   };
   get("resume").onsubmit = (event) => {
@@ -301,8 +346,10 @@
       if (![chat.conversation.targetEndpoint, chat.conversation.initiatorEndpoint].includes(endpoint)) {
         throw new Error("That conversation belongs to a different Hallway thread.");
       }
+      saveDraft();
       chats.set(endpoint, id);
-      showMessages(chat.messages);
+      get("draft").value = drafts.get(draftKey()) || "";
+      startChat(chat.messages);
     });
   };
 
@@ -322,6 +369,12 @@
     const message = event.data;
     if (message.method === "ui/notifications/tool-result") receive(message.params);
     else if (["ping", "ui/resource-teardown"].includes(message.method) && message.id != null) {
+      if (message.method === "ui/resource-teardown") {
+        ++chatSelection;
+        ++timelineSelection;
+        clearTimeout(chatTimer);
+        clearTimeout(timelineTimer);
+      }
       post({ id: message.id, result: {} });
     }
     else if (pending.has(message.id)) {

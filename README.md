@@ -81,7 +81,11 @@ claude plugin install hallway@hallway
 
 In a new Claude Code session, run `/hallway` to open the pane, choose a thread, and follow its timeline or send a message. The pane requires a version of Claude Code with mods enabled.
 
-On shares that use Hallway conversation messages, use **Refresh** to read replies or open a conversation ID to resume a chat. `hallway agents --shared-with-me` lists shared threads directly in the terminal.
+Open conversations refresh automatically every two seconds in the browser, MCP App and Claude Code pane. You can switch chats without losing a draft during the session, or open a conversation ID to resume an earlier chat. Messages remain visible alongside any shared timeline. `hallway agents --shared-with-me` lists shared threads directly in the terminal.
+
+BB also listens for incoming messages and checks periodically to recover after a disconnect. An ask waits for a reply addressed to its own message. For a later check in a text-only MCP client, pass the original `sentMessageId` as `reply_to` to `hallway_wait_for_reply` with `conversation_id` and `after_seq`. Omit `reply_to` to wait for the next incoming message in the conversation.
+
+In a P2P room, **Queued** means the sender is awaiting delivery confirmation, **Delivered** means the remote daemon accepted the message, and **Acknowledged** means a receiving client acknowledged it. None of these states confirms a person read the text. Update both peers for acknowledgement and approval updates.
 
 ### Live BB thread timelines
 
@@ -145,6 +149,17 @@ Connect the plugin to your team's relay or a local P2P room, then run `bb hallwa
 2. **Untrusted sender framing**: Incoming coworker questions in `ask-only` mode enforce read-only inspection; replies to questions *your* agent initiated preserve untrusted-data boundaries without blocking your own coding edits.
 3. **Zero-leak approval alerts**: Over `--channel`, pending messages from non-allowlisted coworkers send metadata-only alerts (sender + `message_id`) — unapproved message bodies are never injected into the LLM's context before human approval.
 4. **Anti-loop limits**: Per-sender rate limits, 16 KiB message cap, and auto-ack on reply. Conversations have no turn limit.
+
+## Testing message delivery
+
+The Rust tests run isolated peers and a local relay. The frontend tests exercise the BB plugin, browser widget, MCP App and Claude Code pane using synthetic accounts. From the repository root, run the following with BB installed and a recent Node.js 22 or 24 release.
+
+```sh
+cargo test --locked
+npm ci --prefix packages/bb-plugin-hallway
+bb plugin build packages/bb-plugin-hallway
+node --test packages/bb-plugin-hallway/test/*.test.mjs tests/chat-clients.test.mjs
+```
 
 ## Repository Layout
 

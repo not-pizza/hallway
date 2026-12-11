@@ -15,6 +15,8 @@ test("verified senders keep their own queues across conversations and retries", 
     fromEndpoint: `${m.fromUser}/cli`, toEndpoint: "sam/port",
     body: "Routing fixture", createdAt: Date.now(),
   }));
+  // Reserve sequence 1 for a request that is still awaiting approval.
+  for (const message of inbox) message.seq++;
   const accepted = [];
   const acked = new Set();
   let simulateDisconnect = true;
@@ -67,4 +69,13 @@ test("verified senders keep their own queues across conversations and retries", 
   await awaitAck("msg_3");
   assert.deepEqual(accepted.map((r) => r.threadId), ["marcus-child", "sam-child", "marcus-child"]);
   assert.ok(acked.has("msg_1"));
+
+  // A previously hidden request becomes eligible after a later one was acked.
+  inbox.unshift({ ...inbox[0], id: "msg_approved_late", seq: 1 });
+  await drain();
+  await awaitAck("msg_approved_late");
+  await drain();
+  await delay(10);
+  assert.equal(accepted.length, 4);
+  assert.equal(accepted[3].threadId, "marcus-child");
 });

@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-hallway",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "engines": {
     "bb": ">=0.49",
@@ -25,12 +25,16 @@
     "zod": "^4.6.5"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.132",
+    "@get-bb/plugin-sdk": "0.6.157",
+    "@testing-library/react": "^16.3.3",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "better-sqlite3": "^12.0.0",
+    "cron-parser": "^5.10.7",
+    "hono": "^4.13.24",
+    "jsdom": "^31.1.0",
     "sonner": "^1.7.4",
     "typescript": "^5.7.0"
   }

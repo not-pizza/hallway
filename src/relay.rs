@@ -1412,6 +1412,7 @@ async fn r_get_conversation(
 #[derive(Deserialize)]
 struct WaitQ {
     after_seq: Option<i64>,
+    reply_to: Option<String>,
     timeout_ms: Option<u64>,
 }
 
@@ -1440,6 +1441,7 @@ async fn r_wait_conversation(
         let msgs = load_conversation_messages(&db, &conv_id);
         let reply = msgs.into_iter().find(|m| {
             m.seq > after_seq
+                && (q.reply_to.is_none() || m.reply_to == q.reply_to)
                 && m.to_user == user.handle
                 && matches!(
                     m.state,

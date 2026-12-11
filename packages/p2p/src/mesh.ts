@@ -34,7 +34,7 @@ export type WirePayload =
       type: "message.receipt";
       messageId: string;
       conversationId: string;
-      state?: "queued" | "pending-approval" | "rejected";
+      state?: "queued" | "delivered" | "acked" | "pending-approval" | "rejected";
       turnCount?: number;
       turnBudget?: number;
       convState?: "open" | "budget-exhausted" | "closed";

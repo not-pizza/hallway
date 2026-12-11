@@ -446,21 +446,22 @@ echo "  List agents:  $INSTALL_BIN/hallway agents"
 
         if (sub === "wait" && method === "GET") {
           const afterSeq = Number(parsedUrl.searchParams.get("after_seq") ?? "0") || 0;
+          const replyTo = parsedUrl.searchParams.get("reply_to") || undefined;
           const timeoutMs = Math.min(
-            Math.max(Number(parsedUrl.searchParams.get("timeout_ms") ?? "30000") || 30_000, 0),
+            Math.max(Number(parsedUrl.searchParams.get("timeout_ms") ?? "30000") || 0, 0),
             60_000,
           );
           const deadline = Date.now() + timeoutMs;
           const ac = new AbortController();
           req.on("close", () => ac.abort());
 
-          let result = store.findReplyAfterSeq(user.handle, conversationId, afterSeq);
+          let result = store.findReplyAfterSeq(user.handle, conversationId, afterSeq, replyTo);
           while (!result.reply && !ac.signal.aborted) {
             const remaining = deadline - Date.now();
             if (remaining <= 0) break;
             await hub.waitForConversation(conversationId, remaining, ac.signal);
             if (ac.signal.aborted) break;
-            result = store.findReplyAfterSeq(user.handle, conversationId, afterSeq);
+            result = store.findReplyAfterSeq(user.handle, conversationId, afterSeq, replyTo);
           }
 
           sendJson(res, 200, result);

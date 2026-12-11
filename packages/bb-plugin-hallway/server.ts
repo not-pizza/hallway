@@ -141,6 +141,13 @@ const candidateThreadSchema = z.object({
 });
 export type CandidateThread = z.infer<typeof candidateThreadSchema>;
 
+const conversationIdSchema = z.string().regex(/^conv_[a-zA-Z0-9_-]+$/).max(128);
+const chatSchema = z.object({
+  conversationId: conversationIdSchema.nullable(),
+  messages: z.array(relayMessageSchema),
+});
+export type PeerChat = z.infer<typeof chatSchema>;
+
 export const rpcContract = defineRpcContract({
   ...sharedWithMeContract,
   thread_view: {
@@ -198,9 +205,14 @@ export const rpcContract = defineRpcContract({
     input: z.object({ messageId: z.string().min(1) }),
     output: z.object({ ok: z.boolean() }),
   },
+  peer_chat: {
+    input: z.object({ endpointId: z.string().min(3), conversationId: conversationIdSchema.optional() }),
+    output: chatSchema,
+  },
   send_message: {
     input: z.object({
       toEndpoint: z.string().min(3),
+      conversationId: conversationIdSchema.optional(),
       body: z.string().min(1).max(16384),
       fromThreadId: z.string().optional(),
     }),
@@ -354,6 +366,10 @@ export default async function plugin(bb: BbPluginApi) {
     `CREATE TRIGGER unshare_collaborator_threads AFTER DELETE ON shared_threads
      BEGIN DELETE FROM collaborator_threads WHERE parent_id = OLD.thread_id; END`,
     `ALTER TABLE collaborator_threads ADD COLUMN timeline_peer TEXT`,
+    `CREATE TABLE peer_chats (
+      relay_url TEXT NOT NULL, owner TEXT NOT NULL, endpoint_id TEXT NOT NULL,
+      conversation_id TEXT NOT NULL, PRIMARY KEY (relay_url, owner, endpoint_id)
+    )`,
   ]);
   db.exec(`CREATE TABLE IF NOT EXISTS pending_replies (
     message_id TEXT PRIMARY KEY,
@@ -363,6 +379,18 @@ export default async function plugin(bb: BbPluginApi) {
     to_endpoint TEXT NOT NULL,
     after_seq INTEGER NOT NULL
   )`);
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS pending_by_conversation ON pending_replies(conversation_id);
+    CREATE TABLE IF NOT EXISTS routed_replies (
+      reply_id TEXT PRIMARY KEY,
+      request_id TEXT NOT NULL,
+      status TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS routed_by_request ON routed_replies(request_id);
+    CREATE TRIGGER IF NOT EXISTS forget_routed_replies AFTER DELETE ON pending_replies
+      BEGIN DELETE FROM routed_replies WHERE request_id = OLD.message_id; END;
+  `);
 
   const relay = new RelayHttpClient(async () => {
     const s = await settings.get();
@@ -424,12 +452,6 @@ export default async function plugin(bb: BbPluginApi) {
       .prepare(`SELECT replied FROM handled_messages WHERE message_id = ?`)
       .get(messageId) as { replied: number } | undefined;
     return row?.replied === 1;
-  }
-
-  function updateCursor(threadId: string, seq: number): void {
-    db.prepare(
-      `UPDATE shared_threads SET cursor = MAX(cursor, ?), updated_at = ? WHERE thread_id = ?`,
-    ).run(seq, Date.now(), threadId);
   }
 
   async function shareThreadInternal(params: {
@@ -562,63 +584,130 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  function watchAdHocReply(threadId: string | undefined, sent: RelaySendResult): void {
-    if (!threadId || !sent.message.fromEndpoint.endsWith("/_adhoc")) return;
-    db.prepare(
-      `INSERT OR IGNORE INTO pending_replies VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(
+  // Several BB threads can use one conversation. Route each reply by its request.
+  type ReplyRoute = {
+    message_id: string;
+    conversation_id: string;
+    thread_id: string;
+    from_endpoint: string;
+    to_endpoint: string;
+    after_seq: number;
+  };
+  let bridgeSignal: AbortSignal | undefined;
+  const waiting = new Set<string>();
+  const pendingChecks = new Set<string>();
+  let checkAll = false;
+  let drainingReplies = false;
+
+  function watchAdHocReply(threadId: string | undefined, sent: RelaySendResult, inFlight = false): boolean {
+    if (!threadId || !sent.message.fromEndpoint.endsWith("/_adhoc")) return false;
+    db.prepare(`INSERT OR IGNORE INTO pending_replies VALUES (?, ?, ?, ?, ?, ?)`).run(
       sent.message.id, sent.conversation.id, threadId, sent.message.fromEndpoint,
       sent.message.toEndpoint, sent.message.seq,
     );
+    if (inFlight) waiting.add(sent.message.id);
+    else if (bridgeSignal) void drainAdHocReplies(bridgeSignal, sent.conversation.id);
+    return true;
   }
 
-  let drainingReplies = false;
-  async function drainAdHocReplies(signal: AbortSignal): Promise<void> {
+  async function deliverReply(row: ReplyRoute, reply: RelayMessage, signal: AbortSignal): Promise<void> {
+    const existing = db.prepare(`SELECT status FROM routed_replies WHERE reply_id = ?`)
+      .get(reply.id) as { status: string } | undefined;
+    if (existing?.status === "acked") return;
+    if (existing?.status !== "sent") {
+      const prompt = [
+        "A reply to the Hallway message you sent arrived after the original tool call. Show the reply to your user. Send a follow-up only if your user requests one.",
+        formatUntrustedInbound(reply, "collaborate", false),
+      ].join("\n\n");
+      // Only a retry after an interrupted dispatch needs to scan BB history.
+      db.prepare(`INSERT OR IGNORE INTO routed_replies VALUES (?, ?, 'dispatching')`)
+        .run(reply.id, row.message_id);
+      if (!existing || !await alreadyDelivered(row.thread_id, prompt)) {
+        await bb.sdk.threads.send({
+          threadId: row.thread_id,
+          mode: "queue-if-active",
+          input: [{ type: "text", text: prompt, mentions: [] }],
+        });
+      }
+      db.prepare(`UPDATE routed_replies SET status = 'sent' WHERE reply_id = ?`).run(reply.id);
+    }
+    if (reply.state !== "acked") await relay.ackMessage(reply.id, signal);
+    db.prepare(`UPDATE routed_replies SET status = 'acked' WHERE reply_id = ?`).run(reply.id);
+  }
+
+  async function checkReplies(conversationId: string, signal: AbortSignal): Promise<void> {
+    const rows = db.prepare(`SELECT * FROM pending_replies WHERE conversation_id = ?`)
+      .all(conversationId) as ReplyRoute[];
+    const routes = new Map(rows.filter((row) => !waiting.has(row.message_id)).map((row) => [row.message_id, row]));
+    if (!routes.size) return;
+    const { conversation, messages } = await relay.getConversation(conversationId, signal);
+    const failed = new Set<string>();
+    for (const reply of messages) {
+      if (signal.aborted) return;
+      const row = reply.replyTo && routes.get(reply.replyTo);
+      if (!row || failed.has(row.message_id) || reply.seq <= row.after_seq ||
+          reply.toEndpoint !== row.from_endpoint || reply.fromUser !== row.to_endpoint.split("/")[0] ||
+          !["queued", "delivered", "acked"].includes(reply.state)) continue;
+      try {
+        await deliverReply(row, reply, signal);
+      } catch (error) {
+        failed.add(row.message_id);
+        if (!signal.aborted) bb.log.warn(`Hallway reply ${reply.id} pending: ${String(error)}`);
+      }
+    }
+    const rejected = new Set(messages.filter((m) => m.state === "rejected").map((m) => m.id));
+    for (const row of routes.values()) {
+      if (!failed.has(row.message_id) && (conversation.state === "closed" || rejected.has(row.message_id))) {
+        db.prepare(`DELETE FROM pending_replies WHERE message_id = ?`).run(row.message_id);
+      }
+    }
+  }
+
+  // Routes can live for the whole lifetime of a BB thread. On a heartbeat
+  // check the unacknowledged inbox once, rather than downloading every old chat.
+  async function reconcileReplies(signal: AbortSignal): Promise<void> {
+    const endpoints = db.prepare(`SELECT DISTINCT from_endpoint FROM pending_replies`)
+      .all() as { from_endpoint: string }[];
+    for (const { from_endpoint } of endpoints) {
+      let after = 0;
+      try {
+        while (!signal.aborted) {
+          const inbox = await relay.getInbox(from_endpoint, after, signal);
+          for (const id of new Set(inbox.messages.map((m) => m.conversationId))) {
+            await drainAdHocReplies(signal, id);
+          }
+          if (inbox.messages.length < 50 || !(inbox.cursor > after)) break;
+          after = inbox.cursor;
+        }
+      } catch (error) {
+        if (!signal.aborted) bb.log.debug(`Could not check Hallway inbox: ${String(error)}`);
+      }
+    }
+  }
+
+  async function drainAdHocReplies(signal: AbortSignal, conversationId?: string): Promise<void> {
+    if (signal.aborted) return;
+    if (conversationId) pendingChecks.add(conversationId);
+    else checkAll = true;
     if (drainingReplies) return;
     drainingReplies = true;
     try {
-      const rows = db.prepare(`SELECT * FROM pending_replies`).all() as {
-        message_id: string;
-        conversation_id: string;
-        thread_id: string;
-        from_endpoint: string;
-        to_endpoint: string;
-        after_seq: number;
-      }[];
-      const remove = db.prepare(`DELETE FROM pending_replies WHERE message_id = ?`);
-      for (const row of rows) {
-        if (signal.aborted) break;
-        try {
-          const { conversation, messages } = await relay.getConversation(row.conversation_id, signal);
-          const original = messages.find((message) => message.id === row.message_id);
-          const reply = messages.find((message) =>
-            message.replyTo === row.message_id &&
-            message.seq > row.after_seq &&
-            message.toEndpoint === row.from_endpoint &&
-            message.fromUser === row.to_endpoint.split("/")[0] &&
-            ["queued", "delivered", "acked"].includes(message.state),
-          );
-          if (!reply) {
-            if (conversation.state === "closed" || original?.state === "rejected") {
-              remove.run(row.message_id);
-            }
-            continue;
+      while (!signal.aborted && (checkAll || pendingChecks.size)) {
+        if (checkAll) {
+          checkAll = false;
+          for (const row of db.prepare(`SELECT DISTINCT conversation_id FROM pending_replies`).all() as { conversation_id: string }[]) {
+            pendingChecks.add(row.conversation_id);
           }
-          const prompt = [
-            "A reply to the Hallway message you sent arrived after the original tool call. Show the reply to your user. Send a follow-up only if your user requests one.",
-            formatUntrustedInbound(reply, "collaborate", false),
-          ].join("\n\n");
-          if (!await alreadyDelivered(row.thread_id, prompt)) {
-            await bb.sdk.threads.send({
-              threadId: row.thread_id,
-              mode: "queue-if-active",
-              input: [{ type: "text", text: prompt, mentions: [] }],
-            });
+        }
+        for (const id of [...pendingChecks]) {
+          if (signal.aborted) return;
+          // A wakeup during the read re-adds this ID for the next pass.
+          pendingChecks.delete(id);
+          try {
+            await checkReplies(id, AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
+          } catch (error) {
+            if (!signal.aborted) bb.log.debug(`Could not check Hallway replies in ${id}: ${String(error)}`);
           }
-          if (reply.state !== "acked") await relay.ackMessage(reply.id, signal);
-          remove.run(row.message_id);
-        } catch (error) {
-          if (!signal.aborted) bb.log.debug(`Could not check late Hallway reply in ${row.conversation_id}: ${String(error)}`);
         }
       }
     } finally {
@@ -763,20 +852,24 @@ export default async function plugin(bb: BbPluginApi) {
         for (const row of rows) {
           if (signal?.aborted) break;
           try {
-            const inbox = await relay.getInbox(row.endpoint_id, row.cursor, signal);
-            let contiguous = true;
+            // Each pass starts from all unacknowledged items. Approval can
+            // make a lower sequence eligible after a newer one was handled.
+            let after = 0;
             const blockedSenders = new Set<string>();
-            for (const msg of inbox.messages) {
-              if (signal?.aborted) break;
-              if (blockedSenders.has(msg.fromUser)) continue;
-              try {
-                await deliverInboundMessage(row, msg);
-                if (contiguous) updateCursor(row.thread_id, msg.seq);
-              } catch (error) {
-                contiguous = false;
-                blockedSenders.add(msg.fromUser);
-                bb.log.warn(`Delivery pending for ${msg.id} on ${row.endpoint_id}: ${String(error)}`);
+            while (!signal?.aborted) {
+              const inbox = await relay.getInbox(row.endpoint_id, after, signal);
+              for (const msg of inbox.messages) {
+                if (signal?.aborted) break;
+                if (blockedSenders.has(msg.fromUser)) continue;
+                try {
+                  await deliverInboundMessage(row, msg);
+                } catch (error) {
+                  blockedSenders.add(msg.fromUser);
+                  bb.log.warn(`Delivery pending for ${msg.id} on ${row.endpoint_id}: ${String(error)}`);
+                }
               }
+              if (inbox.messages.length < 50 || !(inbox.cursor > after)) break;
+              after = inbox.cursor;
             }
           } catch (err) {
             if (!signal?.aborted) {
@@ -850,6 +943,15 @@ export default async function plugin(bb: BbPluginApi) {
       }
     },
   });
+
+  async function readPeerChat(endpointId: string, id: string, signal?: AbortSignal) {
+    const { conversation, messages } = await relay.getConversation(id, signal);
+    if (conversation.id !== id || conversation.targetEndpoint !== endpointId ||
+        !conversation.initiatorEndpoint.endsWith("/_adhoc")) {
+      throw new Error("That conversation belongs to a different Hallway thread.");
+    }
+    return { conversationId: id, messages: messages.slice(-100) };
+  }
 
   // Register RPC handlers for the BB visual UI (app.tsx)
   bb.rpc.register(rpcContract, {
@@ -1110,16 +1212,40 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true };
     },
 
-    async send_message({ toEndpoint, body, fromThreadId }, ctx) {
+    async peer_chat({ endpointId, conversationId }, ctx) {
+      if (conversationId) return readPeerChat(endpointId, conversationId, ctx.experimental_signal);
+      const [cfg, me] = await Promise.all([settings.get(), relay.whoami(ctx.experimental_signal)]);
+      const saved = db.prepare(`SELECT conversation_id FROM peer_chats
+        WHERE relay_url = ? AND owner = ? AND endpoint_id = ?`)
+        .get(cfg.relayUrl, me.handle, endpointId) as { conversation_id: string } | undefined;
+      if (!saved) return { conversationId: null, messages: [] };
+      try {
+        return await readPeerChat(endpointId, saved.conversation_id, ctx.experimental_signal);
+      } catch (error) {
+        if (error instanceof Error && "status" in error && error.status === 404) {
+          return { conversationId: null, messages: [] };
+        }
+        throw error;
+      }
+    },
+
+    async send_message({ toEndpoint, body, fromThreadId, conversationId }, ctx) {
       const shared = fromThreadId ? getSharedByThread(fromThreadId) : undefined;
+      if (conversationId) await readPeerChat(toEndpoint, conversationId, ctx.experimental_signal);
+      const cfg = await settings.get();
       const res = await relay.sendMessage(
         {
           toEndpoint,
           fromEndpoint: shared?.endpoint_id,
+          conversationId,
           body,
         },
         ctx.experimental_signal,
       );
+      if (!shared) {
+        db.prepare(`INSERT OR REPLACE INTO peer_chats VALUES (?, ?, ?, ?)`)
+          .run(cfg.relayUrl, res.message.fromEndpoint.split("/")[0], toEndpoint, res.conversation.id);
+      }
       notifyUi("message-sent");
       return {
         messageId: res.message.id,
@@ -1236,15 +1362,26 @@ export default async function plugin(bb: BbPluginApi) {
         );
       }
 
+      const watching = watchAdHocReply(threadId, sent, true);
       let waited: Awaited<ReturnType<RelayHttpClient["waitForReply"]>> | undefined;
       try {
         waited = await relay.waitForReply(sent.conversation.id, {
           afterSeq: sent.message.seq,
+          replyTo: sent.message.id,
           timeoutMs: timeoutSeconds * 1000,
           signal,
         });
       } finally {
-        if (!waited?.reply) watchAdHocReply(threadId, sent);
+        if (watching) {
+          waiting.delete(sent.message.id);
+          // A synchronous answer already reached BB via the tool result.
+          // Acknowledge it and reconcile any follow-ups that raced the wait.
+          if (waited?.reply) {
+            db.prepare(`INSERT OR IGNORE INTO routed_replies VALUES (?, ?, 'sent')`)
+              .run(waited.reply.id, sent.message.id);
+          }
+          if (bridgeSignal) void drainAdHocReplies(bridgeSignal, sent.conversation.id);
+        }
       }
 
       if (waited.reply) {
@@ -1262,7 +1399,7 @@ export default async function plugin(bb: BbPluginApi) {
       return JSON.stringify(
         {
           status: "timed_out",
-          note: `No reply within ${timeoutSeconds}s. Use hallway_wait_for_reply to check this conversation without sending again.`,
+          note: `No reply within ${timeoutSeconds}s. Use hallway_wait_for_reply with conversationId, afterSeq and sentMessageId to check again.`,
           conversationId: sent.conversation.id,
           sentMessageId: sent.message.id,
           afterSeq: sent.message.seq,
@@ -1275,15 +1412,16 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.agents.registerTool({
     name: "hallway_wait_for_reply",
-    description: "Check for a reply to a previous Hallway message without sending again. Use the conversationId and afterSeq from the original call.",
+    description: "Use conversationId, afterSeq and sentMessageId to check a question without resending. Omit sentMessageId to wait for any later reply.",
     parameters: z.object({
       conversationId: z.string().min(1),
       afterSeq: z.number().int().nonnegative(),
+      sentMessageId: z.string().min(1).optional(),
       timeoutSeconds: z.number().int().min(1).max(60).optional().default(15),
     }),
-    async execute({ conversationId, afterSeq, timeoutSeconds }, { signal }) {
+    async execute({ conversationId, afterSeq, sentMessageId, timeoutSeconds }, { signal }) {
       const { reply } = await relay.waitForReply(conversationId, {
-        afterSeq, timeoutMs: timeoutSeconds * 1000, signal,
+        afterSeq, replyTo: sentMessageId, timeoutMs: timeoutSeconds * 1000, signal,
       });
       return JSON.stringify({
         status: reply ? "replied" : "timed_out",
@@ -1367,9 +1505,10 @@ export default async function plugin(bb: BbPluginApi) {
     notifyUi("thread-deleted");
   });
 
-  // Background service: SSE wakeup stream + periodic heartbeat + cursor drain
+  // SSE wakeups plus periodic reconciliation of unacknowledged messages.
   bb.background.service("hallway-bridge", {
     async start(signal) {
+      bridgeSignal = signal;
       let backoffMs = 1_000;
 
       const heartbeatLoop = (async () => {
@@ -1385,8 +1524,7 @@ export default async function plugin(bb: BbPluginApi) {
               // ignore transient offline
             }
           }
-          await drainAllSharedInboxes(signal);
-          await drainAdHocReplies(signal);
+          await Promise.all([drainAllSharedInboxes(signal), reconcileReplies(signal)]);
         }
       })();
 
@@ -1399,7 +1537,10 @@ export default async function plugin(bb: BbPluginApi) {
                 if (!evt.endpointId || getSharedByEndpoint(evt.endpointId)) {
                   void drainAllSharedInboxes(signal);
                 }
-                if (evt.endpointId?.endsWith("/_adhoc")) void drainAdHocReplies(signal);
+                if (!evt.endpointId || evt.endpointId.endsWith("/_adhoc")) {
+                  void drainAdHocReplies(signal, evt.conversationId);
+                  bb.realtime.publish("hallway-chat-changed", { conversationId: evt.conversationId ?? null });
+                }
               }
               if (
                 evt.type === "message.pending-approval" ||
@@ -1426,6 +1567,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
 
       await heartbeatLoop;
+      if (bridgeSignal === signal) bridgeSignal = undefined;
     },
   });
 

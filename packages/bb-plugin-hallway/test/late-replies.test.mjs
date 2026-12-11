@@ -90,3 +90,103 @@ test("a timed-out ad-hoc ask delivers a later reply to its private BB thread onc
     await service.done;
   }
 });
+
+test("follow-ups survive an immediate answer, overlapping reads, failed acks and plugin reload", async (t) => {
+  const accepted = [];
+  const acked = [];
+  let { bb, harness } = createFakePluginHost({
+    pluginId: "hallway",
+    sdk: { threads: {
+      send: (args) => accepted.push(args),
+      queuedMessages: { list: () => accepted.map((args) => ({ content: args.input })) },
+      events: { list: () => [] },
+    } },
+  });
+  const conversation = { id: "conv_updates", state: "open" };
+  const sent = {
+    id: "msg_question", seq: 2, conversationId: conversation.id,
+    fromEndpoint: "guest/_adhoc", toEndpoint: "owner/room", state: "queued",
+  };
+  const answer = {
+    id: "msg_answer", seq: 4, conversationId: conversation.id, replyTo: sent.id,
+    fromUser: "owner", fromEndpoint: sent.toEndpoint, toEndpoint: sent.fromEndpoint,
+    body: "Immediate", state: "queued",
+  };
+  const unrelated = { ...answer, id: "msg_earlier", seq: 3, replyTo: "msg_other", body: "Other" };
+  const messages = [sent, unrelated, answer];
+  const reads = [];
+  const started = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  let stream;
+  let first = true;
+  let failAck = true;
+  const notify = () => stream.enqueue(new TextEncoder().encode(
+    `data: ${JSON.stringify({ type: "message.queued", endpointId: sent.fromEndpoint, conversationId: conversation.id })}\n\n`,
+  ));
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const { pathname, searchParams } = new URL(url);
+    if (pathname === "/v1/messages") return Response.json({
+      conversation, message: sent, targetPresence: "online", requiresApproval: false,
+    });
+    if (pathname.endsWith("/wait")) {
+      reads.push([searchParams.get("reply_to"), searchParams.get("after_seq")]);
+      // Simulate an earlier daemon ignoring the new filter.
+      return Response.json({ conversation, reply: reads.length === 1 ? unrelated : answer });
+    }
+    if (pathname.endsWith("/conv_updates")) {
+      const snapshot = Response.json({ conversation, messages });
+      if (first) {
+        first = false;
+        started.resolve();
+        await gate.promise;
+      }
+      return snapshot;
+    }
+    if (pathname.endsWith("/ack")) {
+      const id = pathname.split("/").at(-2);
+      if (id === "msg_late" && failAck) {
+        failAck = false;
+        throw new Error("Lost connection");
+      }
+      acked.push(id);
+      return Response.json({});
+    }
+    if (pathname === "/v1/events") return new Response(new ReadableStream({
+      start(controller) {
+        stream = controller;
+        init.signal.addEventListener("abort", () => controller.close(), { once: true });
+      },
+    }));
+    throw new Error(`Unexpected relay request ${pathname}`);
+  });
+  await hallway(bb);
+  t.after(() => harness.lifecycle.dispose());
+  const result = await harness.behavior.callAgentTool("hallway_ask", {
+    toEndpoint: sent.toEndpoint, question: "Second question", timeoutSeconds: 1,
+  }, { threadId: "private" });
+  assert.deepEqual(reads, [[sent.id, "2"], [sent.id, "3"]]);
+  assert.match(JSON.stringify(result), /Immediate/);
+  const service = harness.behavior.runService("hallway-bridge");
+  await started.promise;
+  messages.push({ ...answer, seq: 5, id: "msg_late", body: "Follow-up" });
+  notify();
+  await delay(10);
+  gate.resolve();
+  for (let i = 0; i < 100 && failAck; i++) await delay(5);
+  assert.equal(failAck, false, "the event during a read must trigger another pass");
+  assert.deepEqual(accepted.map((item) => item.threadId), ["private"]);
+  assert.match(accepted[0].input[0].text, /Follow-up/);
+  service.controller.abort();
+  await service.done;
+  ({ harness } = await harness.lifecycle.reload(hallway));
+  messages.push({ ...answer, seq: 6, id: "msg_more", body: "More news" });
+  const restarted = harness.behavior.runService("hallway-bridge");
+  for (let i = 0; i < 100 && !acked.includes("msg_more"); i++) await delay(5);
+  notify();
+  await delay(10);
+  assert.deepEqual(acked, ["msg_answer", "msg_late", "msg_more"]);
+  assert.equal(accepted.length, 2);
+  assert.match(accepted[1].input[0].text, /More news/);
+  restarted.controller.abort();
+  await restarted.done;
+});

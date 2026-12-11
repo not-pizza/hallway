@@ -475,6 +475,31 @@ impl P2pCore {
                 detail_json TEXT NOT NULL DEFAULT '{{}}',
                 created_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_audit_message ON audit(message_id);
+
+            -- Older senders stored the peer's queued receipt verbatim. Only repair
+            -- records updated by a receipt, never a local send still awaiting one.
+            UPDATE messages SET state = 'delivered'
+            WHERE state = 'queued' AND updated_at > created_at
+              AND EXISTS (SELECT 1 FROM audit WHERE message_id = messages.id AND event_type = 'message.sent_p2p')
+              AND NOT EXISTS (SELECT 1 FROM outbox WHERE message_id = messages.id);
+
+            -- A recipient can approve or acknowledge while the original peer is away.
+            -- Only inbound audit records carry the authenticated sender's peer ID.
+            CREATE TABLE IF NOT EXISTS receipt_outbox (
+                message_id TEXT PRIMARY KEY,
+                peer_id TEXT NOT NULL,
+                state TEXT NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS enqueue_receipt AFTER UPDATE OF state ON messages
+            WHEN NEW.state != OLD.state AND NEW.state IN ('queued', 'acked', 'rejected')
+            BEGIN
+                INSERT OR REPLACE INTO receipt_outbox (message_id, peer_id, state)
+                SELECT NEW.id, json_extract(detail_json, '$.irohPeerId'), NEW.state
+                FROM audit WHERE message_id = NEW.id
+                  AND event_type IN ('message.queued', 'message.pending-approval')
+                  AND json_extract(detail_json, '$.irohPeerId') IS NOT NULL;
+            END;
             "
         ))?;
         Ok(())
@@ -695,6 +720,43 @@ impl P2pCore {
         }
     }
 
+    // The same receipt frame works for initial delivery and subsequent state changes.
+    // Keep the newest change until it has been written to the original peer's stream.
+    fn flush_receipts(&self, peer_id: Option<&str>, message_id: Option<&str>) {
+        let pending = {
+            let db = self.db.lock().unwrap();
+            let mut stmt = db
+                .prepare(
+                    "SELECT r.peer_id, m.id, m.conversation_id, r.state FROM receipt_outbox r
+                 JOIN messages m ON m.id = r.message_id
+                 WHERE (?1 IS NULL OR r.peer_id = ?1) AND (?2 IS NULL OR r.message_id = ?2)",
+                )
+                .unwrap();
+            stmt.query_map(params![peer_id, message_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    WireMessage::MessageReceipt {
+                        message_id: r.get(1)?,
+                        conversation_id: r.get(2)?,
+                        state: MessageState::parse(&r.get::<_, String>(3)?),
+                        turn_count: None,
+                        turn_budget: None,
+                        conv_state: None,
+                        target_presence: None,
+                        target_status: None,
+                        error: None,
+                    },
+                ))
+            })
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>()
+        };
+        for (peer, receipt) in pending {
+            self.send_to_peer(&peer, receipt);
+        }
+    }
+
     fn log_audit(
         db: &SqlConnection,
         event_type: &str,
@@ -838,21 +900,41 @@ impl P2pCore {
                 ref conversation_id,
                 state,
                 turn_count,
+                ref error,
                 ..
             } => {
                 let now = now_ms();
                 {
                     let db = self.db.lock().unwrap();
+                    // Queued in the *recipient's* inbox means our outbox has delivered it.
+                    let next = match state {
+                        Some(MessageState::Queued) => MessageState::Delivered,
+                        Some(st) => st,
+                        None if error.is_some() => MessageState::Rejected,
+                        None => return,
+                    };
+                    let changed = db.execute(
+                        "UPDATE messages SET state = ?1, updated_at = ?2,
+                         acked_at = CASE WHEN ?1 = 'acked' THEN ?2 ELSE acked_at END
+                         WHERE id = ?3 AND conversation_id = ?4 AND from_user = ?5 AND to_user = ?6
+                         AND state NOT IN ('acked', 'rejected')
+                         AND NOT (state = 'delivered' AND ?1 = 'pending-approval')",
+                        params![
+                            next.as_str(),
+                            now,
+                            message_id,
+                            conversation_id,
+                            self.identity.handle,
+                            peer_handle
+                        ],
+                    );
+                    if !matches!(changed, Ok(1)) {
+                        return;
+                    }
                     let _ = db.execute(
                         "DELETE FROM outbox WHERE message_id = ?1",
                         params![message_id],
                     );
-                    if let Some(st) = state {
-                        let _ = db.execute(
-                            "UPDATE messages SET state = ?1, updated_at = ?2 WHERE id = ?3",
-                            params![st.as_str(), now, message_id],
-                        );
-                    }
                     if let Some(tc) = turn_count {
                         let _ = db.execute(
                             "UPDATE conversations SET turn_count = ?1, updated_at = ?2 WHERE id = ?3",
@@ -1654,7 +1736,10 @@ async fn run_peer_connection(
     core.sync_peers_to(Some(&remote_id_str));
     core.sync_endpoints_to_peers(Some(&remote_id_str));
     core.flush_outbox_for_handle(&remote_id_str, &remote_handle);
+    core.flush_receipts(Some(&remote_id_str), None);
 
+    let writer_core = core.clone();
+    let writer_peer = remote_id_str.clone();
     let write_cancel = cancel.child_token();
     let writer_cancel = write_cancel.clone();
     let writer = tokio::spawn(async move {
@@ -1665,6 +1750,12 @@ async fn run_peer_connection(
                     let Some(msg) = maybe else { break };
                     if write_frame(&mut send, &msg).await.is_err() {
                         break;
+                    }
+                    if let WireMessage::MessageReceipt { message_id, state: Some(state), .. } = &msg {
+                        let _ = writer_core.db.lock().unwrap().execute(
+                            "DELETE FROM receipt_outbox WHERE message_id = ?1 AND peer_id = ?2 AND state = ?3",
+                            params![message_id, writer_peer, state.as_str()],
+                        );
                     }
                 }
             }
@@ -2743,6 +2834,8 @@ async fn http_ack_message(
         params![now, &message_id],
     );
     let updated = load_message_by_id(&db, &message_id).unwrap();
+    drop(db);
+    core.flush_receipts(None, Some(&message_id));
     Ok(Json(json!({ "message": updated })))
 }
 
@@ -2834,6 +2927,7 @@ async fn http_approve_message(
         load_message_by_id(&db, &message_id).unwrap()
     };
 
+    core.flush_receipts(None, Some(&message_id));
     if add_to_allowlist {
         core.sync_endpoints_to_peers(None);
     }
@@ -2873,6 +2967,8 @@ async fn http_reject_message(
         params![now_ms(), &message_id],
     );
     let updated = load_message_by_id(&db, &message_id).unwrap();
+    drop(db);
+    core.flush_receipts(None, Some(&message_id));
     Ok(Json(json!({ "message": updated })))
 }
 
@@ -2999,6 +3095,7 @@ async fn http_get_conversation(
 #[derive(Deserialize)]
 struct WaitQuery {
     after_seq: Option<i64>,
+    reply_to: Option<String>,
     timeout_ms: Option<u64>,
 }
 
@@ -3024,6 +3121,7 @@ async fn http_wait_conversation(
         let msgs = load_conversation_messages(&db, &conv_id);
         let reply = msgs.into_iter().find(|m| {
             m.seq > after_seq
+                && (q.reply_to.is_none() || m.reply_to == q.reply_to)
                 && m.to_user == core.identity.handle
                 && matches!(
                     m.state,
@@ -3240,5 +3338,49 @@ pub(crate) fn query_inbox_rows(
         endpoint: endpoint_id.to_string(),
         messages,
         cursor,
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    #[test]
+    fn upgrading_only_relabels_confirmed_peer_receipts() {
+        let db = SqlConnection::open_in_memory().unwrap();
+        P2pCore::init_schema(&db).unwrap();
+        for id in ["accepted", "inflight", "unconfirmed", "incoming"] {
+            db.execute(
+                "INSERT INTO messages (id, conversation_id, from_user, from_endpoint,
+                 to_user, to_endpoint, body, state, created_at, updated_at)
+                 VALUES (?1, 'conv', 'alice', 'alice/_adhoc', 'bob', 'bob/room', '', 'queued', 1, ?2)",
+                params![id, if id == "unconfirmed" { 1 } else { 2 }],
+            ).unwrap();
+            if id != "incoming" {
+                P2pCore::log_audit(
+                    &db,
+                    "message.sent_p2p",
+                    "alice",
+                    None,
+                    None,
+                    Some(id),
+                    json!({}),
+                );
+            }
+        }
+        db.execute(
+            "INSERT INTO outbox VALUES ('inflight', 'bob', 'bob/room', '{}', 1)",
+            [],
+        )
+        .unwrap();
+        P2pCore::init_schema(&db).unwrap();
+        for id in ["accepted", "inflight", "unconfirmed", "incoming"] {
+            let expected = if id == "accepted" {
+                MessageState::Delivered
+            } else {
+                MessageState::Queued
+            };
+            assert_eq!(load_message_by_id(&db, id).unwrap().state, expected);
+        }
     }
 }

@@ -447,17 +447,50 @@ impl HallwayClient {
         after_seq: i64,
         timeout_ms: u64,
     ) -> Result<WaitReplyResponse, ClientError> {
-        let path = format!(
-            "/v1/conversations/{}/wait?after_seq={after_seq}&timeout_ms={timeout_ms}",
-            urlencoding::encode(conversation_id)
-        );
-        self.request::<WaitReplyResponse, ()>(
-            Method::GET,
-            &path,
-            None,
-            Some(Duration::from_millis(timeout_ms + 10_000)),
-        )
-        .await
+        self.wait_for_reply_to(conversation_id, after_seq, None, timeout_ms)
+            .await
+    }
+
+    /// Keep the unfiltered wait available for callers following a whole conversation.
+    pub async fn wait_for_reply_to(
+        &self,
+        conversation_id: &str,
+        mut after_seq: i64,
+        reply_to: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<WaitReplyResponse, ClientError> {
+        let start = std::time::Instant::now();
+        let filter = reply_to
+            .map(|id| format!("&reply_to={}", urlencoding::encode(id)))
+            .unwrap_or_default();
+        loop {
+            let remaining = timeout_ms.saturating_sub(start.elapsed().as_millis() as u64);
+            let path = format!(
+                "/v1/conversations/{}/wait?after_seq={after_seq}&timeout_ms={remaining}{filter}",
+                urlencoding::encode(conversation_id)
+            );
+            let mut result = self
+                .request::<WaitReplyResponse, ()>(
+                    Method::GET,
+                    &path,
+                    None,
+                    Some(Duration::from_millis(remaining.saturating_add(10_000))),
+                )
+                .await?;
+            // Older daemons ignore the filter. Skip unrelated replies locally without
+            // consuming them or extending this call's deadline.
+            let Some(reply) = &result.reply else {
+                return Ok(result);
+            };
+            if reply_to.is_none() || reply.reply_to.as_deref() == reply_to {
+                return Ok(result);
+            }
+            if reply.seq <= after_seq || start.elapsed().as_millis() > timeout_ms as u128 {
+                result.reply = None;
+                return Ok(result);
+            }
+            after_seq = reply.seq;
+        }
     }
 
     pub async fn list_audit(&self, limit: u32) -> Result<Vec<AuditEntry>, ClientError> {

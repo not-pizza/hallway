@@ -228,6 +228,7 @@ const TOOLS: ToolDefinition[] = [
           type: "string",
           description: "Conversation id returned by hallway_ask_agent or hallway_send_message",
         },
+        reply_to: { type: "string", description: "The sentMessageId to match when questions overlap." },
         after_seq: {
           type: "number",
           description: "Only return replies with seq > after_seq (pass the afterSeq from the send/ask result)",
@@ -859,14 +860,12 @@ export async function runMcpServer(opts: McpServerOptions): Promise<void> {
     endpointId: string | null;
     sseCleanup: (() => void) | null;
     heartbeatTimer: ReturnType<typeof setInterval> | null;
-    cursor: number;
     pushedIds: Set<string>;
     notifiedApprovalIds: Set<string>;
   } = {
     endpointId: null,
     sseCleanup: null,
     heartbeatTimer: null,
-    cursor: 0,
     pushedIds: new Set(),
     notifiedApprovalIds: new Set(),
   };
@@ -897,7 +896,6 @@ export async function runMcpServer(opts: McpServerOptions): Promise<void> {
     stopChannelBridge();
 
     channelState.endpointId = epId;
-    channelState.cursor = 0;
     channelState.pushedIds.clear();
     channelState.notifiedApprovalIds.clear();
 
@@ -965,9 +963,10 @@ export async function runMcpServer(opts: McpServerOptions): Promise<void> {
         do {
           dirty = false;
           const inbox = await opts.client.getInbox(epId, {
-            afterSeq: channelState.cursor,
+            afterSeq: 0, // Unacknowledged items may be approved out of sequence.
             limit: 50,
           });
+          if (inbox.messages.length === 50) dirty = true;
           for (const msg of inbox.messages) {
             if (channelState.endpointId !== epId) break;
             if (!channelState.pushedIds.has(msg.id)) {
@@ -976,8 +975,8 @@ export async function runMcpServer(opts: McpServerOptions): Promise<void> {
             }
             try {
               await opts.client.ackMessage(msg.id);
-              channelState.cursor = Math.max(channelState.cursor, msg.seq);
             } catch (err) {
+              dirty = false;
               emitLog("warning", `Failed to ack ${msg.id}: ${formatActionableError(err, opts.client.baseUrl)}`);
               break;
             }
@@ -1088,6 +1087,7 @@ export async function runMcpServer(opts: McpServerOptions): Promise<void> {
     progressToken: string | number | undefined,
     progressLabel: string,
     signal: AbortSignal,
+    replyTo?: string,
   ) => {
     const startMs = Date.now();
     const deadlineMs = startMs + timeoutSec * 1000;
@@ -1115,7 +1115,7 @@ export async function runMcpServer(opts: McpServerOptions): Promise<void> {
         if (remainingMs <= 0) break;
         const chunkMs = Math.min(remainingMs, RELAY_POLL_CHUNK_MS);
         lastResult = await opts.client.waitForReply(conversationId, {
-          afterSeq,
+          afterSeq, replyTo,
           timeoutMs: chunkMs,
           signal,
         });
@@ -1126,7 +1126,7 @@ export async function runMcpServer(opts: McpServerOptions): Promise<void> {
       }
       if (lastResult) return lastResult;
       return await opts.client.waitForReply(conversationId, {
-        afterSeq,
+        afterSeq, replyTo,
         timeoutMs: 0,
         signal,
       });
@@ -1291,6 +1291,7 @@ export async function runMcpServer(opts: McpServerOptions): Promise<void> {
           ctx.progressToken,
           toEndpoint,
           ctx.signal,
+          sent.message.id,
         );
 
         if (waited.reply) {
@@ -1327,6 +1328,7 @@ export async function runMcpServer(opts: McpServerOptions): Promise<void> {
           ctx.progressToken,
           conversationId,
           ctx.signal,
+          typeof args.reply_to === "string" ? args.reply_to : undefined,
         );
         return jsonText({
           status: waited.reply ? "replied" : "timed_out",

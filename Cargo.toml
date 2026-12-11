@@ -1,6 +1,6 @@
 [package]
 name = "hallway"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Cross-person coding agent messaging — zero-admin iroh P2P, MCP server with Claude Channels, and optional relay"
 license = "MIT"

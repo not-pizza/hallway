@@ -30,6 +30,7 @@ test("the live view publishes only the opted-in child and strips private SDK dat
   t.after(() => harness.dispose());
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const { pathname } = new URL(url);
+    if (pathname === "/v1/whoami") return Response.json({ handle: "sam" });
     if (pathname === "/v1/endpoints") return Response.json({ endpoint: {
       id: "sam/dev", owner: "sam", allowlist: ["alice", "bob"], mode: "collaborate",
     } });

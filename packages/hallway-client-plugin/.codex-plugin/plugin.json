@@ -1,7 +1,9 @@
 {
   "name": "hallway",
-  "version": "0.1.1",
-  "description": "Open and message coworker threads shared with you on Hallway.",
+  "version": "0.2.0",
+  "license": "MIT",
+  "description": "Find shared agents, delegate work and get answers in the current conversation.",
   "skills": "./skills/",
-  "mcpServers": "./.mcp.json"
+  "mcpServers": "./.codex-plugin/mcp.json",
+  "hooks": "./hooks/codex.json"
 }

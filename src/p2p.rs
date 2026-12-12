@@ -31,11 +31,12 @@ use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::PeerIdentity;
+use crate::delivery::{self, Operation, Progress, RequestStatus, StatusQuery, Submission};
 use crate::protocol::{
     is_valid_endpoint_id, is_valid_slug, now_ms, parse_endpoint_id, AdvertiseEndpointInput,
     AuditEntry, ConnectedPeerInfo, Conversation, ConversationDetail, ConversationState, Endpoint,
     EndpointMode, EndpointPresence, EndpointStatus, InboxResponse, Message, MessageState,
-    P2pStatus, SendMessageInput, SendMessageResult, UpdateEndpointInput, UserInfo,
+    P2pStatus, SendMessageInput, SendMessageResult, UpdateEndpointInput,
     WaitReplyResponse, WakeupEvent, DEFAULT_ENDPOINT_TTL_MS,
     MAX_MESSAGE_BYTES, VERSION,
 };
@@ -233,6 +234,8 @@ enum WireMessage {
         state: Option<MessageState>,
         turn_count: Option<i64>,
         turn_budget: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<Progress>,
         conv_state: Option<ConversationState>,
         target_presence: Option<EndpointPresence>,
         target_status: Option<EndpointStatus>,
@@ -308,6 +311,12 @@ impl ApiErr {
             code: code.into(),
             message: message.into(),
         }
+    }
+}
+
+impl From<delivery::Failure> for ApiErr {
+    fn from((status, code, message): delivery::Failure) -> Self {
+        Self::new(status, code, message)
     }
 }
 
@@ -502,6 +511,7 @@ impl P2pCore {
             END;
             "
         ))?;
+        delivery::init(db)?;
         Ok(())
     }
 
@@ -584,12 +594,10 @@ impl P2pCore {
             |r| {
                 let peer_id: String = r.get(17)?;
                 let connected: i64 = r.get(18)?;
-                let mut ep = row_to_endpoint(r, now, false)?;
-                ep.presence = if connected == 0 || ep.status == EndpointStatus::Offline {
-                    EndpointPresence::MachineOffline
-                } else {
-                    EndpointPresence::Online
-                };
+                let mut ep = row_to_endpoint(r, now, true)?;
+                if connected == 0 {
+                    ep.presence = EndpointPresence::MachineOffline;
+                }
                 Ok((ep, peer_id))
             },
         )
@@ -617,12 +625,10 @@ impl P2pCore {
             let remotes = stmt
                 .query_map([], |r| {
                     let connected: i64 = r.get(17)?;
-                    let mut ep = row_to_endpoint(r, now, false)?;
-                    ep.presence = if connected == 0 || ep.status == EndpointStatus::Offline {
-                        EndpointPresence::MachineOffline
-                    } else {
-                        EndpointPresence::Online
-                    };
+                    let mut ep = row_to_endpoint(r, now, true)?;
+                    if connected == 0 {
+                        ep.presence = EndpointPresence::MachineOffline;
+                    }
                     Ok(ep)
                 })
                 .unwrap()
@@ -741,6 +747,7 @@ impl P2pCore {
                         state: MessageState::parse(&r.get::<_, String>(3)?),
                         turn_count: None,
                         turn_budget: None,
+                        progress: delivery::read_progress(&db, &r.get::<_, String>(1)?)?,
                         conv_state: None,
                         target_presence: None,
                         target_status: None,
@@ -900,12 +907,14 @@ impl P2pCore {
                 ref conversation_id,
                 state,
                 turn_count,
+                progress,
                 ref error,
                 ..
             } => {
                 let now = now_ms();
                 {
-                    let db = self.db.lock().unwrap();
+                    let mut guard = self.db.lock().unwrap();
+                    let Ok(db) = guard.transaction() else { return };
                     // Queued in the *recipient's* inbox means our outbox has delivered it.
                     let next = match state {
                         Some(MessageState::Queued) => MessageState::Delivered,
@@ -928,19 +937,36 @@ impl P2pCore {
                             peer_handle
                         ],
                     );
-                    if !matches!(changed, Ok(1)) {
+                    let Ok(changed) = changed else { return };
+                    let Ok(request) = load_message_by_id(&db, message_id) else { return };
+                    if request.from_user != self.identity.handle || request.to_user != peer_handle
+                        || request.conversation_id != *conversation_id { return; }
+                    let progress_changed = match progress {
+                        Some(update) if update.revision > 0 && matches!(request.state,
+                            MessageState::Acked | MessageState::Delivered) => {
+                            let Ok(saved) = delivery::save_progress(&db, message_id, update) else { return };
+                            saved
+                        }
+                        _ => false,
+                    };
+                    if changed == 0 && !progress_changed { return; }
+                    if db.execute("DELETE FROM outbox WHERE message_id = ?1", [message_id]).is_err() {
                         return;
                     }
-                    let _ = db.execute(
-                        "DELETE FROM outbox WHERE message_id = ?1",
-                        params![message_id],
-                    );
                     if let Some(tc) = turn_count {
                         let _ = db.execute(
-                            "UPDATE conversations SET turn_count = ?1, updated_at = ?2 WHERE id = ?3",
+                            "UPDATE conversations SET turn_count = MAX(turn_count, ?1), updated_at = ?2 WHERE id = ?3",
                             params![tc, now, conversation_id],
                         );
                     }
+                    if db.commit().is_err() { return; }
+                    let _ = self.events_tx.send(WakeupEvent {
+                        event_type: if progress_changed { "task.updated" } else { "message.receipt" }.into(),
+                        seq: Some(request.seq),
+                        endpoint_id: Some(request.from_endpoint),
+                        conversation_id: Some(request.conversation_id),
+                        message_id: Some(request.id),
+                    });
                 }
                 if let Some(tx) = self.receipt_waiters.lock().unwrap().remove(message_id) {
                     let _ = tx.send(msg);
@@ -957,7 +983,9 @@ impl P2pCore {
                 reply_to,
                 created_at,
             } => {
-                if from_user != peer_handle || to_user != self.identity.handle {
+                if from_user != peer_handle || to_user != self.identity.handle
+                    || !matches!(parse_endpoint_id(&from_endpoint), Ok((owner,_)) if owner == peer_handle)
+                    || !matches!(parse_endpoint_id(&to_endpoint), Ok((owner,_)) if owner == self.identity.handle) {
                     let _ = self.send_to_peer(
                         peer_id,
                         WireMessage::MessageReceipt {
@@ -966,6 +994,7 @@ impl P2pCore {
                             state: None,
                             turn_count: None,
                             turn_budget: None,
+                            progress: None,
                             conv_state: None,
                             target_presence: None,
                             target_status: None,
@@ -987,6 +1016,7 @@ impl P2pCore {
                             state: None,
                             turn_count: None,
                             turn_budget: None,
+                            progress: None,
                             conv_state: None,
                             target_presence: None,
                             target_status: None,
@@ -1004,8 +1034,9 @@ impl P2pCore {
                 let dup: Option<(String, String)> = {
                     let db = self.db.lock().unwrap();
                     db.query_row(
-                        "SELECT state, conversation_id FROM messages WHERE id = ?1",
-                        params![&message_id],
+                        "SELECT state, conversation_id FROM messages WHERE id = ?1 AND conversation_id = ?2
+                         AND from_user = ?3 AND from_endpoint = ?4 AND to_user = ?5 AND to_endpoint = ?6",
+                        params![&message_id, &conversation_id, peer_handle, &from_endpoint, &to_user, &to_endpoint],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .ok()
@@ -1019,6 +1050,7 @@ impl P2pCore {
                             state: MessageState::parse(&st).or(Some(MessageState::Queued)),
                             turn_count: None,
                             turn_budget: None,
+                            progress: None,
                             conv_state: None,
                             target_presence: Some(EndpointPresence::Online),
                             target_status: Some(EndpointStatus::Idle),
@@ -1058,6 +1090,7 @@ impl P2pCore {
                             state: None,
                             turn_count: None,
                             turn_budget: None,
+                            progress: None,
                             conv_state: None,
                             target_presence: None,
                             target_status: None,
@@ -1092,6 +1125,7 @@ impl P2pCore {
                                 state: None,
                                 turn_count: None,
                                 turn_budget: None,
+                                progress: None,
                                 conv_state: None,
                                 target_presence: None,
                                 target_status: None,
@@ -1115,7 +1149,7 @@ impl P2pCore {
                     };
                     if existing_conv.is_none() {
                         let init_turns = if msg_state == MessageState::Queued { 1 } else { 0 };
-                        let _ = tx.execute(
+                        if tx.execute(
                             "INSERT INTO conversations (
                                 id, initiator_user, initiator_endpoint, target_user, target_endpoint,
                                 turn_count, state, created_at, updated_at
@@ -1129,24 +1163,22 @@ impl P2pCore {
                                 init_turns,
                                 now
                             ],
-                        );
+                        ).is_err() { return; }
                     } else if let Some(ref c) = existing_conv {
                         if msg_state == MessageState::Queued {
-                            let next_count = c.turn_count + 1;
-                            let next_state = "open";
-                            let _ = tx.execute(
-                                "UPDATE conversations SET turn_count = ?1, state = ?2, updated_at = ?3 WHERE id = ?4",
-                                params![next_count, next_state, now, &c.id],
-                            );
+                            if tx.execute(
+                                "UPDATE conversations SET turn_count = turn_count + 1, state = 'open', updated_at = ?1 WHERE id = ?2",
+                                params![now, &c.id],
+                            ).is_err() { return; }
                         } else {
-                            let _ = tx.execute(
+                            if tx.execute(
                                 "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
                                 params![now, &c.id],
-                            );
+                            ).is_err() { return; }
                         }
                     }
 
-                    let _ = tx.execute(
+                    if tx.execute(
                         "INSERT INTO messages (
                             id, conversation_id, from_user, from_endpoint, to_user, to_endpoint,
                             body, reply_to, state, created_at, updated_at, acked_at
@@ -1164,7 +1196,7 @@ impl P2pCore {
                             created_at,
                             now
                         ],
-                    );
+                    ).is_err() { return; }
 
                     Self::log_audit(
                         &tx,
@@ -1213,6 +1245,7 @@ impl P2pCore {
                         state: Some(msg_state),
                         turn_count: Some(saved_conv.turn_count),
                         turn_budget: None,
+                        progress: None,
                         conv_state: Some(saved_conv.state),
                         target_presence: Some(
                             local_ep
@@ -1309,7 +1342,9 @@ impl P2pCore {
     async fn send_message_local_or_p2p(
         &self,
         input: SendMessageInput,
+        operation_id: Option<String>,
     ) -> Result<SendMessageResult, ApiErr> {
+        let operation = Operation::new(&self.identity.handle, operation_id, &input)?;
         if input.body.is_empty() {
             return Err(ApiErr::new(
                 StatusCode::BAD_REQUEST,
@@ -1390,8 +1425,11 @@ impl P2pCore {
                 let tx = db.transaction().map_err(|e| {
                     ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())
                 })?;
+                if let Some(saved) = operation.claim(&tx, &msg_id, local_target.as_ref())? {
+                    return Ok(saved);
+                }
                 if existing_conv.is_none() {
-                    let _ = tx.execute(
+                    tx.execute(
                         "INSERT INTO conversations (
                             id, initiator_user, initiator_endpoint, target_user, target_endpoint,
                             turn_count, state, created_at, updated_at
@@ -1404,21 +1442,19 @@ impl P2pCore {
                             &input.to_endpoint,
                             now
                         ],
-                    );
+                    ).map_err(delivery::db_error)?;
                 } else if let Some(ref c) = existing_conv {
-                    let next_count = c.turn_count + 1;
-                    let next_state = "open";
-                    let _ = tx.execute(
-                        "UPDATE conversations SET turn_count = ?1, state = ?2, updated_at = ?3 WHERE id = ?4",
-                        params![next_count, next_state, now, &c.id],
-                    );
+                    tx.execute(
+                        "UPDATE conversations SET turn_count = turn_count + 1, state = 'open', updated_at = ?1 WHERE id = ?2",
+                        params![now, &c.id],
+                    ).map_err(delivery::db_error)?;
                 }
-                let _ = tx.execute(
+                tx.execute(
                     "INSERT OR IGNORE INTO reply_grants (conversation_id, granted_user, target_endpoint, created_at)
                      VALUES (?1, ?2, ?3, ?4)",
                     params![&conv_id, &self.identity.handle, &from_endpoint, now],
-                );
-                let _ = tx.execute(
+                ).map_err(delivery::db_error)?;
+                tx.execute(
                     "INSERT INTO messages (
                         id, conversation_id, from_user, from_endpoint, to_user, to_endpoint,
                         body, reply_to, state, created_at, updated_at, acked_at
@@ -1434,7 +1470,7 @@ impl P2pCore {
                         &input.reply_to,
                         now
                     ],
-                );
+                ).map_err(delivery::db_error)?;
                 tx.commit().map_err(|e| {
                     ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())
                 })?;
@@ -1491,8 +1527,11 @@ impl P2pCore {
             let tx = db.transaction().map_err(|e| {
                 ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())
             })?;
+            if let Some(saved) = operation.claim(&tx, &msg_id, remote_ep.as_ref().map(|(ep, _)| ep))? {
+                return Ok(saved);
+            }
             if existing_conv.is_none() {
-                let _ = tx.execute(
+                tx.execute(
                     "INSERT INTO conversations (
                         id, initiator_user, initiator_endpoint, target_user, target_endpoint,
                         turn_count, state, created_at, updated_at
@@ -1505,21 +1544,19 @@ impl P2pCore {
                         &input.to_endpoint,
                         now
                     ],
-                );
+                ).map_err(delivery::db_error)?;
             } else if let Some(ref c) = existing_conv {
-                let next_count = c.turn_count + 1;
-                let next_state = "open";
-                let _ = tx.execute(
-                    "UPDATE conversations SET turn_count = ?1, state = ?2, updated_at = ?3 WHERE id = ?4",
-                    params![next_count, next_state, now, &c.id],
-                );
+                tx.execute(
+                    "UPDATE conversations SET turn_count = turn_count + 1, state = 'open', updated_at = ?1 WHERE id = ?2",
+                    params![now, &c.id],
+                ).map_err(delivery::db_error)?;
             }
-            let _ = tx.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO reply_grants (conversation_id, granted_user, target_endpoint, created_at)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![&conv_id, to_owner, &from_endpoint, now],
-            );
-            let _ = tx.execute(
+            ).map_err(delivery::db_error)?;
+            tx.execute(
                 "INSERT INTO messages (
                     id, conversation_id, from_user, from_endpoint, to_user, to_endpoint,
                     body, reply_to, state, created_at, updated_at, acked_at
@@ -1535,7 +1572,7 @@ impl P2pCore {
                     &input.reply_to,
                     now
                 ],
-            );
+            ).map_err(delivery::db_error)?;
             let wire = WireMessage::MessageDeliver {
                 message_id: msg_id.clone(),
                 conversation_id: conv_id.clone(),
@@ -1742,19 +1779,30 @@ async fn run_peer_connection(
     let writer_peer = remote_id_str.clone();
     let write_cancel = cancel.child_token();
     let writer_cancel = write_cancel.clone();
+    let writer_handle = remote_handle.clone();
     let writer = tokio::spawn(async move {
+        // A lost receipt on a healthy connection must not require the next
+        // user message or a reconnect. Retries preserve the original wire ID.
+        let mut retry = tokio::time::interval(Duration::from_secs(15));
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        retry.tick().await;
         loop {
             tokio::select! {
                 _ = writer_cancel.cancelled() => break,
+                _ = retry.tick() => {
+                    writer_core.flush_outbox_for_handle(&writer_peer, &writer_handle);
+                    writer_core.flush_receipts(Some(&writer_peer), None);
+                }
                 maybe = rx.recv() => {
                     let Some(msg) = maybe else { break };
                     if write_frame(&mut send, &msg).await.is_err() {
                         break;
                     }
-                    if let WireMessage::MessageReceipt { message_id, state: Some(state), .. } = &msg {
+                    if let WireMessage::MessageReceipt { message_id, state: Some(state), progress, .. } = &msg {
                         let _ = writer_core.db.lock().unwrap().execute(
-                            "DELETE FROM receipt_outbox WHERE message_id = ?1 AND peer_id = ?2 AND state = ?3",
-                            params![message_id, writer_peer, state.as_str()],
+                            "DELETE FROM receipt_outbox WHERE message_id = ?1 AND peer_id = ?2 AND state = ?3
+                             AND COALESCE((SELECT revision FROM task_progress WHERE message_id = ?1), 0) = ?4",
+                            params![message_id, writer_peer, state.as_str(), progress.map_or(0, |p| p.revision)],
                         );
                     }
                 }
@@ -2262,8 +2310,11 @@ pub async fn start_p2p_node(opts: P2pNodeOptions) -> Result<RunningP2pNode> {
             "/v1/thread-views/{owner}/{slug}",
             get(http_thread_view).put(http_publish_thread_views),
         )
-        .route("/v1/messages", post(http_send_message))
-        .route("/v1/messages/{id}/reply", post(http_reply_message))
+        .route("/v1/attention", get(http_attention))
+        .route("/v1/operations/{id}", get(http_submission))
+        .route("/v1/messages/{id}/status", get(http_request_status).patch(http_report_status))
+        .route("/v1/messages", post(http_send_message).put(http_send_message))
+        .route("/v1/messages/{id}/reply", post(http_reply_message).put(http_reply_message))
         .route("/v1/messages/{id}/ack", post(http_ack_message))
         .route("/v1/messages/{id}/approve", post(http_approve_message))
         .route("/v1/messages/{id}/reject", post(http_reject_message))
@@ -2326,14 +2377,16 @@ async fn http_healthz() -> impl IntoResponse {
 async fn http_whoami(
     State(core): State<Arc<P2pCore>>,
     headers: HeaderMap,
-) -> Result<Json<UserInfo>, ApiErr> {
+) -> Result<Json<Value>, ApiErr> {
     check_local_auth(&core, &headers)?;
-    Ok(Json(UserInfo {
-        handle: core.identity.handle.clone(),
-        login: format!("{}@p2p", core.identity.handle),
-        display_name: core.identity.display_name.clone(),
-        auth_method: "p2p".to_string(),
-    }))
+    Ok(Json(json!({
+        "handle": core.identity.handle,
+        "login": format!("{}@p2p", core.identity.handle),
+        "displayName": core.identity.display_name,
+        "authMethod": "p2p",
+        "roomId": core.room_id,
+        "peerId": core.identity.peer_id,
+    })))
 }
 
 async fn http_p2p_status(
@@ -2739,19 +2792,85 @@ async fn http_delete_endpoint(
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn http_submission(
+    State(core): State<Arc<P2pCore>>,
+    headers: HeaderMap,
+    AxumPath(op): AxumPath<String>,
+) -> Result<Json<delivery::SavedSubmission>, ApiErr> {
+    check_local_auth(&core, &headers)?;
+    let db = core.db.lock().unwrap();
+    Ok(Json(delivery::find_submission(&db, &core.identity.handle, &op)?))
+}
+
+async fn http_attention(
+    State(core): State<Arc<P2pCore>>,
+    headers: HeaderMap,
+    Query(query): Query<StatusQuery>,
+) -> Result<Json<Vec<delivery::Attention>>, ApiErr> {
+    check_local_auth(&core, &headers)?;
+    let db = core.db.lock().unwrap();
+    Ok(Json(delivery::attention(&db, &core.identity.handle, query)?))
+}
+
+async fn http_request_status(
+    State(core): State<Arc<P2pCore>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<StatusQuery>,
+) -> Result<Json<RequestStatus>, ApiErr> {
+    check_local_auth(&core, &headers)?;
+    let db = core.db.lock().unwrap();
+    Ok(Json(delivery::status(&db, &core.identity.handle, &id, query)?))
+}
+
+async fn http_report_status(
+    State(core): State<Arc<P2pCore>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(update): Json<Progress>,
+) -> Result<StatusCode, ApiErr> {
+    check_local_auth(&core, &headers)?;
+    {
+        let mut db = core.db.lock().unwrap();
+        let err = |e: rusqlite::Error| ApiErr::new(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string());
+        let tx = db.transaction().map_err(err)?;
+        let Some(m) = delivery::report(&tx, &core.identity.handle, &id, update)? else {
+            return Ok(StatusCode::NO_CONTENT);
+        };
+        tx.execute(
+            "INSERT OR REPLACE INTO receipt_outbox (message_id, peer_id, state)
+             SELECT m.id, json_extract(a.detail_json, '$.irohPeerId'), m.state
+             FROM messages m JOIN audit a ON a.message_id = m.id
+             WHERE m.id = ?1 AND a.event_type IN ('message.queued','message.pending-approval')
+               AND json_extract(a.detail_json, '$.irohPeerId') IS NOT NULL", [&id],
+        ).map_err(err)?;
+        tx.commit().map_err(err)?;
+        if m.from_user == core.identity.handle {
+            let _ = core.events_tx.send(WakeupEvent {
+                event_type: "task.updated".into(),
+                seq: Some(m.seq), endpoint_id: Some(m.from_endpoint),
+                conversation_id: Some(m.conversation_id), message_id: Some(m.id),
+            });
+        }
+    }
+    core.flush_receipts(None, Some(&id));
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn http_send_message(
     State(core): State<Arc<P2pCore>>,
     headers: HeaderMap,
-    Json(input): Json<SendMessageInput>,
+    Json(input): Json<Submission>,
 ) -> Result<(StatusCode, Json<SendMessageResult>), ApiErr> {
     check_local_auth(&core, &headers)?;
-    let res = core.send_message_local_or_p2p(input).await?;
+    let res = core.send_message_local_or_p2p(input.message, input.operation_id).await?;
     Ok((StatusCode::CREATED, Json(res)))
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReplyBody {
+    operation_id: Option<String>,
     body: String,
     from_endpoint: Option<String>,
 }
@@ -2792,7 +2911,7 @@ async fn http_reply_message(
             conversation_id: Some(orig.conversation_id),
             reply_to: Some(orig.id),
             body: input.body,
-        })
+        }, input.operation_id)
         .await?;
     Ok((StatusCode::CREATED, Json(res)))
 }
@@ -3075,6 +3194,7 @@ async fn http_get_conversation(
     State(core): State<Arc<P2pCore>>,
     headers: HeaderMap,
     AxumPath(conv_id): AxumPath<String>,
+    Query(q): Query<StatusQuery>,
 ) -> Result<Json<ConversationDetail>, ApiErr> {
     check_local_auth(&core, &headers)?;
     let db = core.db.lock().unwrap();
@@ -3085,7 +3205,7 @@ async fn http_get_conversation(
             format!("Conversation {conv_id} not found"),
         )
     })?;
-    let messages = load_conversation_messages(&db, &conv_id);
+    let messages = load_conversation_messages(&db, &conv_id, q.after_seq.unwrap_or(0));
     Ok(Json(ConversationDetail {
         conversation: conv,
         messages,
@@ -3118,16 +3238,7 @@ async fn http_wait_conversation(
                 format!("Conversation {conv_id} not found"),
             )
         })?;
-        let msgs = load_conversation_messages(&db, &conv_id);
-        let reply = msgs.into_iter().find(|m| {
-            m.seq > after_seq
-                && (q.reply_to.is_none() || m.reply_to == q.reply_to)
-                && m.to_user == core.identity.handle
-                && matches!(
-                    m.state,
-                    MessageState::Queued | MessageState::Delivered | MessageState::Acked
-                )
-        });
+        let reply = delivery::next_reply(&db, &conv_id, &core.identity.handle, after_seq, q.reply_to.as_deref())?;
         Ok(WaitReplyResponse {
             reply,
             conversation: conv,
@@ -3282,15 +3393,15 @@ pub(crate) fn load_conversation_row(db: &SqlConnection, id: &str) -> rusqlite::R
     )
 }
 
-pub(crate) fn load_conversation_messages(db: &SqlConnection, conv_id: &str) -> Vec<Message> {
+pub(crate) fn load_conversation_messages(db: &SqlConnection, conv_id: &str, after: i64) -> Vec<Message> {
     let mut stmt = db
         .prepare(
             "SELECT seq, id, conversation_id, from_user, from_endpoint, to_user, to_endpoint,
                     body, reply_to, state, created_at, updated_at, acked_at
-             FROM messages WHERE conversation_id = ?1 ORDER BY seq ASC",
+             FROM messages WHERE conversation_id = ?1 AND seq > ?2 ORDER BY seq ASC",
         )
         .unwrap();
-    stmt.query_map(params![conv_id], row_to_message)
+    stmt.query_map(params![conv_id, after], row_to_message)
         .unwrap()
         .filter_map(Result::ok)
         .collect()

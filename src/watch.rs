@@ -40,6 +40,19 @@ pub struct WatchOptions {
     pub heartbeat_ms: u64,
 }
 
+// The CLI exits successfully after queueing even if resuming the session
+// fails. Retrying a successful queue command would insert the same turn twice.
+pub(crate) async fn queue_codex(thread: &str, text: &str) -> Result<bool> {
+    let out = tokio::time::timeout(Duration::from_secs(10), Command::new("codex")
+        .args(["queue", "--thread", thread, "--message", text, "--resume"])
+        .kill_on_drop(true).output()).await??;
+    if !out.status.success() {
+        return Err(anyhow!("codex queue failed ({})", out.status));
+    }
+    let warnings = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    Ok(!warnings.contains("resum"))
+}
+
 async fn deliver(msg: &Message, formatted: &str, opts: &WatchOptions) -> Result<()> {
     match opts.adapter {
         WatchAdapter::Stdout => {
@@ -54,13 +67,8 @@ async fn deliver(msg: &Message, formatted: &str, opts: &WatchOptions) -> Result<
                 .codex_thread
                 .as_deref()
                 .ok_or_else(|| anyhow!("--thread <codex-session-id> is required for --adapter codex"))?;
-            let out = Command::new("codex")
-                .args(["queue", "--thread", thread, "--message", formatted, "--resume"])
-                .output()
-                .await?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr);
-                return Err(anyhow!("codex queue failed: {}", err.trim()));
+            if !queue_codex(thread, formatted).await? {
+                eprintln!("[hallway watch] queued, but session resume was not confirmed");
             }
             eprintln!(
                 "[hallway watch] queued msg {} into codex thread {}",

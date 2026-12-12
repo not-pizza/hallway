@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { JSDOM } from "jsdom";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import hallway from "../dist/server.js";
 
@@ -44,56 +43,25 @@ test("peer composer restores its conversation, reuses it and rejects a different
   assert.equal(sent.length, 2);
 });
 
-test("the BB peer view shows idle replies, keeps drafts and reuses the ID on a second send", async (t) => {
-  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://bb.test" });
-  Object.assign(globalThis, {
-    window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
-    MutationObserver: dom.window.MutationObserver,
+test("native discovery returns only authorized shares without a frontend bundle", async (t) => {
+  const manifest = (await import("../package.json", { with: { type: "json" } })).default;
+  assert.equal(manifest.bb.app, undefined);
+  const { bb, harness } = createFakePluginHost({ pluginId: "hallway" });
+  t.after(() => harness.lifecycle.dispose());
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const { pathname, searchParams } = new URL(url);
+    if (pathname.endsWith("/whoami")) return Response.json({ handle: "guest" });
+    assert.equal(pathname, "/v1/endpoints");
+    assert.equal(searchParams.get("owner"), "owner");
+    assert.equal(searchParams.get("q"), "Build");
+    return Response.json({ endpoints: [
+      { id: endpointId, title: "Build", owner: "owner", allowlist: ["guest", "another"] },
+      { id: "owner/code", title: "Private", owner: "owner", allowlist: ["another"] },
+      { id: "guest/foo", title: "My share", owner: "guest", allowlist: ["*"] },
+    ] });
   });
-  const { renderSlot, loadPluginApp } = await import("@get-bb/plugin-sdk/testing/app");
-  const { fireEvent, waitFor } = await import("@testing-library/react");
-  globalThis.__bbPluginRuntime = { jsxRuntime: await import("react/jsx-runtime"), sonner: await import("sonner") };
-  const app = await loadPluginApp(() => import("../dist/app.js"));
-  const sent = [];
-  const messages = [];
-  const endpoint = { id: endpointId, owner: "owner", title: "Room", presence: "online", mode: "collaborate" };
-  let mounted;
-  const mount = () => renderSlot(app.navPanels[0], { subPath: "peer/" + endpointId }, {
-    pluginId: "hallway",
-    rpc: {
-      state: () => ({
-        relayConnected: true, relayUrl: "fixture", me: { handle: "guest" },
-        directory: [endpoint], sharedThreads: [], forks: [], approvals: [],
-      }),
-      candidate_threads: () => ({ threads: [] }),
-      thread_view: () => ({ state: "unavailable" }),
-      peer_chat: () => ({ conversationId: messages.length ? conversation.id : null, messages: [...messages] }),
-      send_message: (args) => {
-        sent.push(args);
-        messages.push({ ...first, id: "msg_" + sent.length, body: args.body });
-        return { conversationId: conversation.id, messageId: messages.at(-1).id, targetPresence: "online", requiresApproval: false };
-      },
-    },
-  });
-  mounted = mount();
-  t.after(async () => { await mounted.lifecycle.unmount(); dom.window.close(); });
-  const edit = async (value) => fireEvent.change(await mounted.findByLabelText("Message " + endpointId), { target: { value } });
-  async function send(body) {
-    await edit(body);
-    const button = mounted.getByRole("button", { name: "Send message" });
-    await waitFor(() => assert.equal(button.disabled, false));
-    fireEvent.click(button);
-    await mounted.findByText(body, { selector: "div" });
-  }
-  await send("First question");
-  assert.ok(mounted.inspection.rpcCalls.some((r) => r.method === "thread_view"));
-  messages.push({ ...first, fromEndpoint: endpointId, toEndpoint: first.fromEndpoint, body: "An idle reply" });
-  await mounted.behavior.emitRealtime("hallway-chat-changed", { conversationId: conversation.id });
-  await mounted.findByText("An idle reply");
-  await send("Second question");
-  assert.equal(sent[1].conversationId, conversation.id);
-  await edit("Not sent yet");
-  await mounted.lifecycle.unmount();
-  mounted = mount();
-  await mounted.findByDisplayValue("Not sent yet");
+  await hallway(bb);
+  const result = await harness.behavior.callAgentTool("hallway_shared_with_me", { owner: "owner", query: "Build" });
+  assert.match(JSON.stringify(result), /Build/);
+  assert.doesNotMatch(JSON.stringify(result), /another|Private|My share|allowlist/);
 });

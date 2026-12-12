@@ -27,6 +27,7 @@ use crate::p2p::{
     load_conversation_messages, load_conversation_row, load_message_by_id, query_inbox_rows,
     row_to_endpoint, row_to_message,
 };
+use crate::delivery::{self, Operation, Progress, RequestStatus, StatusQuery, Submission};
 use crate::protocol::{
     is_valid_endpoint_id, is_valid_slug, normalize_handle, now_ms, parse_endpoint_id,
     AdvertiseEndpointInput, AuditEntry, ConversationDetail, ConversationState, Endpoint,
@@ -97,6 +98,12 @@ impl RelayErr {
             code: code.into(),
             message: message.into(),
         }
+    }
+}
+
+impl From<delivery::Failure> for RelayErr {
+    fn from((status, code, message): delivery::Failure) -> Self {
+        Self::new(status, code, message)
     }
 }
 
@@ -210,6 +217,7 @@ impl RelayState {
             );
             "
         ))?;
+        delivery::init(db)?;
         Ok(())
     }
 
@@ -394,7 +402,9 @@ impl RelayState {
         &self,
         from_user: &str,
         input: SendMessageInput,
+        operation_id: Option<String>,
     ) -> Result<SendMessageResult, RelayErr> {
+        let operation = Operation::new(from_user, operation_id, &input)?;
         if input.body.is_empty() {
             return Err(RelayErr::new(
                 StatusCode::BAD_REQUEST,
@@ -512,9 +522,12 @@ impl RelayState {
             let tx = db.transaction().map_err(|e| {
                 RelayErr::new(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())
             })?;
+            if let Some(saved) = operation.claim(&tx, &msg_id, target_ep.as_ref())? {
+                return Ok(saved);
+            }
             if existing_conv.is_none() {
                 let init_turns = if msg_state == MessageState::Queued { 1 } else { 0 };
-                let _ = tx.execute(
+                tx.execute(
                     "INSERT INTO conversations (
                         id, initiator_user, initiator_endpoint, target_user, target_endpoint,
                         turn_count, state, created_at, updated_at
@@ -528,28 +541,26 @@ impl RelayState {
                         init_turns,
                         now
                     ],
-                );
+                ).map_err(delivery::db_error)?;
             } else if let Some(ref c) = existing_conv {
                 if msg_state == MessageState::Queued {
-                    let next_count = c.turn_count + 1;
-                    let next_state = "open";
-                    let _ = tx.execute(
-                        "UPDATE conversations SET turn_count = ?1, state = ?2, updated_at = ?3 WHERE id = ?4",
-                        params![next_count, next_state, now, &c.id],
-                    );
+                    tx.execute(
+                        "UPDATE conversations SET turn_count = turn_count + 1, state = 'open', updated_at = ?1 WHERE id = ?2",
+                        params![now, &c.id],
+                    ).map_err(delivery::db_error)?;
                 } else {
-                    let _ = tx.execute(
+                    tx.execute(
                         "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
                         params![now, &c.id],
-                    );
+                    ).map_err(delivery::db_error)?;
                 }
             }
-            let _ = tx.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO reply_grants (conversation_id, granted_user, target_endpoint, created_at)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![&conv_id, to_user, &from_endpoint, now],
-            );
-            let _ = tx.execute(
+            ).map_err(delivery::db_error)?;
+            tx.execute(
                 "INSERT INTO messages (
                     id, conversation_id, from_user, from_endpoint, to_user, to_endpoint,
                     body, reply_to, state, created_at, updated_at, acked_at
@@ -566,8 +577,8 @@ impl RelayState {
                     msg_state.as_str(),
                     now
                 ],
-            );
-            let _ = tx.execute(
+            ).map_err(delivery::db_error)?;
+            tx.execute(
                 "INSERT INTO audit (event_type, actor, endpoint_id, conversation_id, message_id, detail_json, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
@@ -583,7 +594,7 @@ impl RelayState {
                     json!({ "fromEndpoint": from_endpoint }).to_string(),
                     now
                 ],
-            );
+            ).map_err(delivery::db_error)?;
             tx.commit().map_err(|e| {
                 RelayErr::new(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())
             })?;
@@ -678,8 +689,11 @@ pub async fn start_relay_server(opts: RelayOptions) -> Result<RunningRelay> {
             "/v1/thread-views/{owner}/{slug}",
             get(r_thread_view).put(r_publish_thread_views),
         )
-        .route("/v1/messages", post(r_send_message))
-        .route("/v1/messages/{id}/reply", post(r_reply_message))
+        .route("/v1/attention", get(r_attention))
+        .route("/v1/operations/{id}", get(r_submission))
+        .route("/v1/messages/{id}/status", get(r_request_status).patch(r_report_status))
+        .route("/v1/messages", post(r_send_message).put(r_send_message))
+        .route("/v1/messages/{id}/reply", post(r_reply_message).put(r_reply_message))
         .route("/v1/messages/{id}/ack", post(r_ack_message))
         .route("/v1/messages/{id}/approve", post(r_approve_message))
         .route("/v1/messages/{id}/reject", post(r_reject_message))
@@ -1071,20 +1085,69 @@ async fn r_delete_endpoint(
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn r_submission(
+    State(st): State<Arc<RelayState>>,
+    headers: HeaderMap,
+    AxumPath(op): AxumPath<String>,
+) -> Result<Json<delivery::SavedSubmission>, RelayErr> {
+    let user = st.authenticate(&headers)?;
+    let db = st.db.lock().unwrap();
+    Ok(Json(delivery::find_submission(&db, &user.handle, &op)?))
+}
+
+async fn r_attention(
+    State(st): State<Arc<RelayState>>,
+    headers: HeaderMap,
+    Query(query): Query<StatusQuery>,
+) -> Result<Json<Vec<delivery::Attention>>, RelayErr> {
+    let user = st.authenticate(&headers)?;
+    let db = st.db.lock().unwrap();
+    Ok(Json(delivery::attention(&db, &user.handle, query)?))
+}
+
+async fn r_request_status(
+    State(st): State<Arc<RelayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<StatusQuery>,
+) -> Result<Json<RequestStatus>, RelayErr> {
+    let user = st.authenticate(&headers)?;
+    let db = st.db.lock().unwrap();
+    Ok(Json(delivery::status(&db, &user.handle, &id, query)?))
+}
+
+async fn r_report_status(
+    State(st): State<Arc<RelayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(update): Json<Progress>,
+) -> Result<StatusCode, RelayErr> {
+    let user = st.authenticate(&headers)?;
+    if let Some(m) = delivery::report(&st.db.lock().unwrap(), &user.handle, &id, update)? {
+        let _ = st.events_tx.send((Some(m.from_user), WakeupEvent {
+            event_type: "task.updated".into(),
+            seq: Some(m.seq), endpoint_id: Some(m.from_endpoint),
+            conversation_id: Some(m.conversation_id), message_id: Some(m.id),
+        }));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn r_send_message(
     State(st): State<Arc<RelayState>>,
     headers: HeaderMap,
-    Json(input): Json<SendMessageInput>,
+    Json(input): Json<Submission>,
 ) -> Result<(StatusCode, Json<SendMessageResult>), RelayErr> {
     let user = st.authenticate(&headers)?;
     st.check_rate(&user.handle)?;
-    let res = st.send_message_internal(&user.handle, input)?;
+    let res = st.send_message_internal(&user.handle, input.message, input.operation_id)?;
     Ok((StatusCode::CREATED, Json(res)))
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReplyIn {
+    operation_id: Option<String>,
     body: String,
     from_endpoint: Option<String>,
 }
@@ -1135,6 +1198,7 @@ async fn r_reply_message(
             reply_to: Some(orig.id),
             body: input.body,
         },
+        input.operation_id,
     )?;
     Ok((StatusCode::CREATED, Json(res)))
 }
@@ -1171,10 +1235,10 @@ async fn r_ack_message(
         ));
     }
     let now = now_ms();
-    let _ = db.execute(
+    db.execute(
         "UPDATE messages SET state='acked', acked_at=COALESCE(acked_at, ?1), updated_at=?1 WHERE id=?2",
         params![now, &msg_id],
-    );
+    ).map_err(delivery::db_error)?;
     Ok(Json(json!({ "message": load_message_by_id(&db, &msg_id).unwrap() })))
 }
 
@@ -1280,10 +1344,15 @@ async fn r_reject_message(
             "Message is not pending your approval",
         ));
     }
-    let _ = db.execute(
+    db.execute(
         "UPDATE messages SET state='rejected', updated_at=?1 WHERE id=?2",
         params![now_ms(), &msg_id],
-    );
+    ).map_err(delivery::db_error)?;
+    let _ = st.events_tx.send((Some(msg.from_user), WakeupEvent {
+        event_type: "message.receipt".into(), seq: Some(msg.seq),
+        endpoint_id: Some(msg.from_endpoint), conversation_id: Some(msg.conversation_id),
+        message_id: Some(msg.id),
+    }));
     Ok(Json(json!({ "message": load_message_by_id(&db, &msg_id).unwrap() })))
 }
 
@@ -1385,6 +1454,7 @@ async fn r_get_conversation(
     State(st): State<Arc<RelayState>>,
     headers: HeaderMap,
     AxumPath(conv_id): AxumPath<String>,
+    Query(q): Query<StatusQuery>,
 ) -> Result<Json<ConversationDetail>, RelayErr> {
     let user = st.authenticate(&headers)?;
     let db = st.db.lock().unwrap();
@@ -1402,7 +1472,7 @@ async fn r_get_conversation(
             "Not a participant in this conversation",
         ));
     }
-    let messages = load_conversation_messages(&db, &conv_id);
+    let messages = load_conversation_messages(&db, &conv_id, q.after_seq.unwrap_or(0));
     Ok(Json(ConversationDetail {
         conversation: conv,
         messages,
@@ -1438,16 +1508,7 @@ async fn r_wait_conversation(
         if conv.initiator_user != user.handle && conv.target_user != user.handle {
             return Err(RelayErr::new(StatusCode::FORBIDDEN, "forbidden", "Forbidden"));
         }
-        let msgs = load_conversation_messages(&db, &conv_id);
-        let reply = msgs.into_iter().find(|m| {
-            m.seq > after_seq
-                && (q.reply_to.is_none() || m.reply_to == q.reply_to)
-                && m.to_user == user.handle
-                && matches!(
-                    m.state,
-                    MessageState::Queued | MessageState::Delivered | MessageState::Acked
-                )
-        });
+        let reply = delivery::next_reply(&db, &conv_id, &user.handle, after_seq, q.reply_to.as_deref())?;
         Ok(WaitReplyResponse {
             reply,
             conversation: conv,

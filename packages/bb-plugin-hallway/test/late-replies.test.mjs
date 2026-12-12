@@ -24,7 +24,7 @@ test("a timed-out ad-hoc ask delivers a later reply to its private BB thread onc
   };
   const reply = {
     id: "msg_reply", seq: 2, conversationId: conversation.id, replyTo: sent.id,
-    fromUser: "sam", fromEndpoint: "sam/wafer", toEndpoint: sent.fromEndpoint,
+    toUser: "marcus", fromUser: "sam", fromEndpoint: "sam/wafer", toEndpoint: sent.fromEndpoint,
     body: "This is the answer.", state: "queued",
   };
   let replyAvailable = false;
@@ -35,6 +35,9 @@ test("a timed-out ad-hoc ask delivers a later reply to its private BB thread onc
   ));
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const path = new URL(url).pathname;
+    if (path === "/v1/attention") return new Response(null, { status: 404 });
+    if (path === "/v1/whoami") return Response.json({ handle: "marcus" });
+    if (path === "/v1/endpoints") return Response.json({ endpoints: [{ id: "sam/wafer", owner: "sam", allowlist: ["marcus"] }] });
     if (path === "/v1/messages") {
       sendCount++;
       return Response.json({
@@ -82,7 +85,7 @@ test("a timed-out ad-hoc ask delivers a later reply to its private BB thread onc
     assert.equal(delivered.length, 1);
     const read = await harness.callAgentTool("hallway_wait_for_reply", {
       conversationId: conversation.id, afterSeq: sent.seq, timeoutSeconds: 1,
-    });
+    }, { threadId: "private" });
     assert.match(JSON.stringify(read), /This is the answer/);
     assert.equal(sendCount, 1);
   } finally {
@@ -109,7 +112,7 @@ test("follow-ups survive an immediate answer, overlapping reads, failed acks and
   };
   const answer = {
     id: "msg_answer", seq: 4, conversationId: conversation.id, replyTo: sent.id,
-    fromUser: "owner", fromEndpoint: sent.toEndpoint, toEndpoint: sent.fromEndpoint,
+    toUser: "guest", fromUser: "owner", fromEndpoint: sent.toEndpoint, toEndpoint: sent.fromEndpoint,
     body: "Immediate", state: "queued",
   };
   const unrelated = { ...answer, id: "msg_earlier", seq: 3, replyTo: "msg_other", body: "Other" };
@@ -125,6 +128,9 @@ test("follow-ups survive an immediate answer, overlapping reads, failed acks and
   ));
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const { pathname, searchParams } = new URL(url);
+    if (pathname === "/v1/attention") return new Response(null, { status: 404 });
+    if (pathname === "/v1/whoami") return Response.json({ handle: "guest" });
+    if (pathname === "/v1/endpoints") return Response.json({ endpoints: [{ id: "owner/room", owner: "owner", allowlist: ["guest"] }] });
     if (pathname === "/v1/messages") return Response.json({
       conversation, message: sent, targetPresence: "online", requiresApproval: false,
     });

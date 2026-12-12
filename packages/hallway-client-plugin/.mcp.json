@@ -3,7 +3,12 @@
     "hallway": {
       "type": "stdio",
       "command": "hallway",
-      "args": ["mcp"]
+      "args": [
+        "mcp",
+        "--client",
+        "claude-code",
+        "--channel"
+      ]
     }
   }
 }

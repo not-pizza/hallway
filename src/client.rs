@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::delivery::{RequestStatus, operation_id};
 use crate::protocol::{
     parse_endpoint_id, AdvertiseEndpointInput, AuditEntry, ConversationDetail,
     Endpoint, EndpointStatus, HealthResponse, InboxResponse, Message, P2pStatus, SendMessageInput,
@@ -144,6 +145,34 @@ impl HallwayClient {
     pub async fn whoami(&self, timeout: Option<Duration>) -> Result<UserInfo, ClientError> {
         self.request::<UserInfo, ()>(Method::GET, "/v1/whoami", None, timeout)
             .await
+    }
+
+    pub(crate) async fn delivery_scope(&self) -> Result<(String, String), ClientError> {
+        let timeout = Some(Duration::from_secs(3));
+        let me: Value = self.request::<_, ()>(Method::GET, "/v1/whoami", None, timeout).await?;
+        let handle = me["handle"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| ClientError {
+            status: 0, code: "identity_missing".into(), message: "Missing Hallway identity".into()
+        })?;
+        let scope = if me["authMethod"] == "p2p" {
+            match (me["roomId"].as_str(), me["peerId"].as_str()) {
+                (Some(room), Some(peer)) => json!(["p2p",room,peer,handle]),
+                _ => {
+                    let status = self.p2p_status(timeout).await?.ok_or_else(|| ClientError {
+                        status: 0, code: "room_missing".into(), message: "Missing Hallway room identity".into()
+                    })?;
+                    json!(["p2p",status.room_id,status.peer_id,handle])
+                }
+            }
+        } else {
+            json!(["relay",self.base_url,handle])
+        };
+        use sha2::{Sha256, Digest};
+        Ok((handle.to_owned(), format!("{:x}",Sha256::digest(scope.to_string()))))
+    }
+
+    pub(crate) async fn find_submission(&self, op: &str) -> Result<crate::delivery::SavedSubmission, ClientError> {
+        self.request::<_, ()>(Method::GET, &format!("/v1/operations/{}", urlencoding::encode(op)),
+            None, Some(Duration::from_secs(3))).await
     }
 
     pub async fn p2p_status(&self, timeout: Option<Duration>) -> Result<Option<P2pStatus>, ClientError> {
@@ -326,8 +355,45 @@ impl HallwayClient {
         &self,
         input: &SendMessageInput,
     ) -> Result<SendMessageResult, ClientError> {
-        self.request(Method::POST, "/v1/messages", Some(input), None)
-            .await
+        self.send_message_with_id(input, &operation_id()).await
+    }
+
+    pub async fn send_message_with_id(
+        &self,
+        input: &SendMessageInput,
+        key: &str,
+    ) -> Result<SendMessageResult, ClientError> {
+        self.submit("/v1/messages", serde_json::to_value(input).unwrap(), key).await
+    }
+
+    // Only the new API understands PUT. A lost POST response against an
+    // older daemon must never turn into a second unkeyed POST.
+    async fn submit(&self, path: &str, mut payload: Value, key: &str) -> Result<SendMessageResult, ClientError> {
+        if key.is_empty() {
+            return Err(ClientError { status: 400, code: "invalid_operation".into(), message: "Missing operation ID".into() });
+        }
+        payload["operationId"] = Value::String(key.into());
+        let timeout = Some(Duration::from_secs(15));
+        let first = self.request(Method::POST, path, Some(&payload), timeout).await;
+        match first {
+            Err(err) if err.status == 0 || err.status >= 500 || err.code == "decode_error" => {
+                match self.request(Method::PUT, path, Some(&payload), timeout).await {
+                    Err(e) if matches!(e.status, 404 | 405) => Err(err),
+                    result => result,
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub(crate) async fn attention(&self, after: i64) -> Result<Vec<crate::delivery::Attention>, ClientError> {
+        let path = format!("/v1/attention?after_seq={}", after.max(0));
+        self.request::<_, ()>(Method::GET, &path, None, Some(Duration::from_secs(3))).await
+    }
+
+    pub async fn request_status(&self, id: &str, after: i64) -> Result<RequestStatus, ClientError> {
+        let path = format!("/v1/messages/{}/status?after_seq={}", urlencoding::encode(id), after.max(0));
+        self.request::<_, ()>(Method::GET, &path, None, Some(Duration::from_secs(8))).await
     }
 
     pub async fn reply_message(
@@ -341,7 +407,7 @@ impl HallwayClient {
         if let Some(ep) = from_endpoint {
             payload["fromEndpoint"] = Value::String(ep.to_string());
         }
-        self.request(Method::POST, &path, Some(&payload), None).await
+        self.submit(&path, payload, &operation_id()).await
     }
 
     pub async fn get_inbox(

@@ -784,7 +784,7 @@ async fn two_mcp_servers_over_iroh_p2p_with_channels_progress_cancel_and_resourc
     sam_mcp.call(json!(2), "tools/list", json!({})).await;
     let tools_resp = sam_mcp.wait_id(2).await;
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 19);
     for t in tools {
         assert!(t["annotations"]["title"].is_string());
         assert!(t["annotations"]["readOnlyHint"].is_boolean());
@@ -1124,13 +1124,10 @@ async fn relay_auth_allowlist_approvals_and_unlimited_turns() {
         .iter()
         .find(|tool| tool["name"] == "hallway_shared_with_me")
         .unwrap();
-    let uri = shared_tool["_meta"]["ui"]["resourceUri"].as_str().unwrap();
-    mcp.call(json!(22), "resources/read", json!({ "uri": uri })).await;
+    assert!(shared_tool.get("_meta").is_none());
+    mcp.call(json!(22), "resources/list", json!({})).await;
     let resource = mcp.wait_id(22).await;
-    assert_eq!(
-        resource["result"]["contents"][0]["mimeType"],
-        "text/html;profile=mcp-app"
-    );
+    assert!(!resource.to_string().contains("ui://"));
 
     mcp.call(
         json!(23),

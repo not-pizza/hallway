@@ -190,8 +190,16 @@ enum Commands {
         #[arg(long, default_value = "ask-only")]
         mode: String,
     },
+    /// Supply pending Hallway reply notices to a native client hook on stdin
+    ClientHook {
+        #[arg(long, value_enum)]
+        client: hallway::native::Host,
+    },
     /// Run the stdio MCP server (supports Claude Code Channels via --channel)
     Mcp {
+        /// Enable durable native delivery for this specific client
+        #[arg(long, value_enum)]
+        client: Option<hallway::native::Host>,
         #[arg(long)]
         endpoint: Option<String>,
         #[arg(long)]
@@ -476,6 +484,25 @@ async fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match &cli.command {
+        Commands::ClientHook { client: host } => {
+            use tokio::io::AsyncReadExt;
+            let dir = hallway::config::get_state_dir();
+            if !dir.join("native-replies.db").is_file() { return Ok(()); }
+            let hook = async {
+                let mut raw = Vec::new();
+                tokio::io::stdin().take(512 * 1024).read_to_end(&mut raw).await?;
+                let event: serde_json::Value = serde_json::from_slice(&raw)?;
+                let native = hallway::native::Native::new(*host, &dir, None);
+                if !native.prepare_hook(&event)? { return Ok(None); }
+                let (client, _) = resolve_client(&cli, false).await?;
+                native.hook(&client, &event).await
+            };
+            // A disconnected Hallway should never delay an unrelated prompt.
+            if let Ok(Ok(Some(value))) = tokio::time::timeout(Duration::from_secs(2), hook).await {
+                println!("{value}");
+            }
+            return Ok(());
+        }
         Commands::McpConfig {
             client,
             command,
@@ -1506,6 +1533,7 @@ async fn run() -> Result<()> {
         }
 
         Commands::Mcp {
+            client: host,
             endpoint,
             mode: mode_str,
             channel,
@@ -1519,7 +1547,16 @@ async fn run() -> Result<()> {
             let mut opts = McpServerOptions::new(client);
             opts.endpoint_id = endpoint;
             opts.mode = mode_str.as_deref().and_then(EndpointMode::parse);
+            if host == Some(hallway::native::Host::Codex) && channel {
+                anyhow::bail!("Use --channel with Claude Code, not the Codex adapter.");
+            }
             opts.enable_channel = channel;
+            opts.native = host.map(|h| hallway::native::Native::new(
+                h, &hallway::config::get_state_dir(),
+                if h == hallway::native::Host::ClaudeCode {
+                    std::env::var("CLAUDE_CODE_SESSION_ID").ok()
+                } else { None },
+            ));
             run_mcp_server(opts, BufReader::new(tokio::io::stdin()), tokio::io::stdout(), cancel)
                 .await?;
         }
@@ -1641,6 +1678,7 @@ async fn run() -> Result<()> {
         Commands::Room { .. }
         | Commands::Daemon { .. }
         | Commands::Config { .. }
+        | Commands::ClientHook { .. }
         | Commands::McpConfig { .. }
         | Commands::Relay { .. } => unreachable!(),
     }

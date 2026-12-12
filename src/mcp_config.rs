@@ -10,6 +10,9 @@ pub struct McpConfigOptions<'a> {
 
 pub fn render_mcp_config(opts: McpConfigOptions<'_>) -> String {
     let mut base_args = vec!["mcp".to_string()];
+    if opts.client == "codex" && !opts.channel {
+        base_args.extend(["--client".to_string(), "codex".to_string()]);
+    }
     if opts.channel || opts.client == "claude-code" {
         base_args.push("--channel".to_string());
     }
@@ -39,7 +42,7 @@ pub fn render_mcp_config(opts: McpConfigOptions<'_>) -> String {
 
     match opts.client {
         "claude-code" => format!(
-            "# Claude Code (with live MCP Channel push delivery):\nclaude mcp add hallway -- {} {}",
+            "# Claude Code (channel delivery requires host opt-in):\nclaude mcp add hallway -- {} {}",
             opts.command,
             base_args.join(" ")
         ),
@@ -84,6 +87,10 @@ pub fn render_mcp_config(opts: McpConfigOptions<'_>) -> String {
             if let Some(u) = opts.url {
                 cc.push_str(&format!(" --url {u}"));
             }
+            let mut codex_args = non_channel_args.clone();
+            if !opts.channel {
+                codex_args.extend(["--client".to_string(), "codex".to_string()]);
+            }
             let generic = json!({
                 "mcpServers": {
                     "hallway": {
@@ -102,14 +109,14 @@ pub fn render_mcp_config(opts: McpConfigOptions<'_>) -> String {
                 }
             });
             format!(
-                "# Claude Code (live push via MCP Channels):\n{cc}\n\n\
+                "# Claude Code (channel delivery requires host opt-in):\n{cc}\n\n\
                  # Cursor / Claude Desktop / generic MCP (mcp.json):\n{}\n\n\
                  # VS Code (.vscode/mcp.json):\n{}\n\n\
                  # Codex CLI (~/.codex/config.toml):\n[mcp_servers.hallway]\ncommand = {}\nargs = [{}]",
                 serde_json::to_string_pretty(&generic).unwrap(),
                 serde_json::to_string_pretty(&vscode).unwrap(),
                 serde_json::to_string(opts.command).unwrap(),
-                non_channel_args
+                codex_args
                     .iter()
                     .map(|a| serde_json::to_string(a).unwrap())
                     .collect::<Vec<_>>()

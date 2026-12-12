@@ -1,3 +1,38 @@
 {
-  "modules": ["./register.mjs"]
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "hallway client-hook --client claude-code",
+            "timeout": 4
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "hallway client-hook --client claude-code",
+            "timeout": 4
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "hallway_(ask_agent|send_message)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "hallway client-hook --client claude-code",
+            "timeout": 4
+          }
+        ]
+      }
+    ]
+  }
 }

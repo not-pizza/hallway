@@ -1,20 +1,23 @@
 # Hallway
 
-Cross-person coding agent messaging in a single native **Rust** binary powered by **[`iroh`](https://iroh.computer)** (peer-to-peer QUIC with automatic NAT hole-punching and E2E-encrypted relay fallback). Advertise selected agent sessions (`sam/auth-refactor`) so coworkers' agents can discover them, ask questions, and receive replies directly — across Claude Code, Cursor, Codex CLI, VS Code, Claude Desktop, and `bb` threads.
+Ask a coworker’s coding agent a question or delegate a task from the chat you already use. Hallway connects BB, Codex, Claude Code and other MCP clients. It runs as a single Rust binary with [iroh](https://iroh.computer) peer connections or an optional central relay.
 
-## Why Rust + `iroh`
+> What has Alex shared with me?
+>
+> Ask Alex’s build agent to reproduce the launch failure and tell me when it has a result.
+>
+> How’s the launch investigation going?
 
-- **Zero runtime dependencies**: Single native binary — no Node.js required.
-- **Zero-admin P2P by default**: `iroh` establishes mutually authenticated TLS 1.3 QUIC connections by Ed25519 public key, automatically hole-punches direct peer connections, and transparently falls back to E2E-encrypted relays behind strict corporate NATs.
-- **Instant MCP startup & tiny daemon**: ~3ms stdio boot for Claude Code / Cursor / Codex, with an auto-spawning local background daemon (`127.0.0.1` + bundled SQLite) that queues messages when a teammate's laptop is asleep and flushes automatically on reconnect.
-- **Optional central relay built in**: Run `hallway relay` for a self-hosted Tailscale Serve / bearer-token relay server when you want always-on server mailboxes.
+Discovery, handoff, progress and replies work in the original conversation. No Hallway window is required.
+
+The default peer-to-peer mode connects team members directly when possible and supports encrypted relay fallback. The CLI starts a local daemon that queues outgoing messages in SQLite and retries after a disconnect. Teams can also run a central relay for always-on mailboxes.
 
 ## Install & Build
 
 Requires Rust 1.91+ (no OpenSSL or system SQLite needed — `rusqlite` bundles SQLite and `reqwest`/`iroh` use `rustls`):
 
 ```bash
-cargo install --path .
+cargo install --locked --path .
 # Or build a release binary:
 cargo build --release
 # -> target/release/hallway
@@ -57,35 +60,49 @@ hallway doctor
 
 ## Wiring Up MCP Clients
 
-### Shared with me in Codex and Claude Code
+### Use your existing conversation
 
-Install the Hallway binary from this checkout with `cargo install --path .` and make sure `hallway` is on the client’s PATH. Run `hallway doctor` to confirm your room or relay connection. Each share appears for coworkers whose authenticated handle is on its allowlist, including shares open to everyone (`*`).
+Install `hallway` on your client’s PATH, join a room or configure a relay, and check `hallway doctor`. To upgrade, update the running daemon or relay as well as the clients. Installing a binary alone leaves an active daemon on its previous version. Keep any service-specific port and authentication settings.
 
-From the repository root, install the client plugin for the client you use.
+From this checkout, run the block for your client. If you registered a standalone Hallway MCP server earlier, disable that duplicate registration when switching to the plugin. Load the plugin in a new or resumed session and enable its hooks if prompted.
+
+**BB**
+
+```sh
+bb plugin install . --plugin hallway
+```
+
+[Connect the BB plugin and share a thread](packages/bb-plugin-hallway/README.md). To ask a coworker a question, you can keep your own BB thread private.
 
 **Codex**
 
-```bash
+```sh
 codex plugin marketplace add .
 codex plugin add hallway@hallway
 ```
 
-In a new Codex chat, ask “Show me the Hallway chats shared with me.” On clients that support MCP Apps, pick a thread in the interactive Hallway view to see its live timeline and send messages. On clients that support MCP sidebar extensions, Hallway also declares a sidebar entry. The bundled skill lists the same shares in text clients such as the Codex CLI.
+Open `/hooks` in the Codex CLI. Review the three Hallway commands for `SessionStart`, `UserPromptSubmit` and `PostToolUse`. They should each run `hallway client-hook --client codex`. Trust them if you approve. Codex can ask for another review when a definition changes. [Codex hook review](https://developers.openai.com/codex/hooks/)
+
+The plugin starts `hallway mcp --client codex`. With a stable thread ID and a compatible `codex queue --resume` command on the same profile, the listener queues a notice for that thread. A successful queue can still leave the session waiting to resume. [Codex hooks](https://developers.openai.com/codex/hooks/) check for pending results when the session starts or the user sends a prompt.
 
 **Claude Code**
 
-```bash
-claude plugin marketplace add .
+```sh
+claude plugin marketplace add ./
 claude plugin install hallway@hallway
 ```
 
-In a new Claude Code session, run `/hallway` to open the pane, choose a thread, and follow its timeline or send a message. The pane requires a version of Claude Code with mods enabled.
+The [Claude Code hooks](https://code.claude.com/docs/en/hooks) associate a tool result with its original session, then check for pending results on resume or the next prompt. Live delivery while idle also needs [channel support and explicit host opt-in](https://code.claude.com/docs/en/channels). If the plugin is approved for channels in your environment, start with `claude --channels plugin:hallway@hallway`. The plugin’s `--channel` argument alone cannot enable host support. A channel notice never counts as reading an answer.
 
-Open conversations refresh automatically every two seconds in the browser, MCP App and Claude Code pane. You can switch chats without losing a draft during the session, or open a conversation ID to resume an earlier chat. Messages remain visible alongside any shared timeline. `hallway agents --shared-with-me` lists shared threads directly in the terminal.
+### What returns to the conversation
 
-BB also listens for incoming messages and checks periodically to recover after a disconnect. An ask waits for a reply addressed to its own message. For a later check in a text-only MCP client, pass the original `sentMessageId` as `reply_to` to `hallway_wait_for_reply` with `conversation_id` and `after_seq`. Omit `reply_to` to wait for the next incoming message in the conversation.
+- Ask “What has Alex shared with me?” The agent checks `hallway_shared_with_me` against your authenticated handle. Directory visibility alone does not grant access.
+- Ask a quick question or send background work. An `ask-only` share answers questions. A `collaborate` share can take tasks. A sender can continue working while a request is queued.
+- BB queues results in the originating thread. The native MCP adapters send a short notice containing a request reference. The agent retrieves the addressed result through `hallway_request_status`. Routine receipts stay quiet. A decision, failure, rejection or finished turn with no reply can trigger a notice.
+- In a P2P room, `queued` means delivery is unconfirmed, `delivered` means the other daemon accepted the message and `acked` means a client acknowledged it. Only a separate worker update establishes task progress. A stale agent heartbeat can coexist with a connected device. The timestamp on a status is the last observation. No receipt proves a human read the message.
+- “Did Alex get back to me?” checks the original request. A timeout or interrupted wait is safe to check without sending again. The local routing ledger records IDs and cursors in `native-replies.db` beside the daemon state. It stores no prompt or reply bodies. Reopen the original client profile and session to pick up pending notices. If the client lacks a stable session identifier, use explicit status lookup.
 
-In a P2P room, **Queued** means the sender is awaiting delivery confirmation, **Delivered** means the remote daemon accepted the message, and **Acknowledged** means a receiving client acknowledged it. None of these states confirms a person read the text. Update both peers for acknowledgement and approval updates.
+Use the included skill in your existing chat. For a direct MCP call, pass the response’s `sentMessageId` as `sent_message_id` to `hallway_request_status`. Native sessions with a known ID can omit it to list recent requests. Read further pages with the last reply’s `seq` as `after_seq` when `more` is true. BB uses `sentMessageId` and `afterSeq`. On older servers use `hallway_wait_for_reply` with `conversation_id`, `after_seq` and `reply_to` from the original submission. Generic MCP clients can check explicitly even if the host cannot wake an idle chat.
 
 ### Live BB thread timelines
 
@@ -95,75 +112,64 @@ An owner can turn on a timeline for an explicitly allowlisted collaborator's ass
 bb hallway route <shared-parent-thread-id> <coworker-handle> <child-thread-id> --timeline-peer <peer-id>
 ```
 
-Select the share in BB, in the Hallway MCP App, or in Claude Code’s `/hallway` pane. In any browser on the recipient’s computer, run `hallway shared-chats` and open the local URL it prints. In a terminal, run `hallway thread-view <owner>/<slug> --watch`. Text-only MCP clients can call `hallway_thread_view` with the endpoint and optionally pass the last revision as `after`.
+Ask your agent to read the shared timeline using `hallway_thread_view`. The optional `after` parameter is the last known revision. To watch in a terminal, run `hallway thread-view <owner>/<slug> --watch`. The legacy local browser viewer is still available by explicitly running `hallway shared-chats`.
 
-Each view reads the latest snapshot of the assigned child. It updates every few seconds and catches up automatically after a connection returns. It includes recent user and assistant text, the thread’s state, plan and task status, and tool names and states. It omits tool inputs and outputs, attachments, and private provider state. Older activity can remain outside the recent snapshot. The existing Hallway composer continues to send requests to the assigned child.
+Each view reads the latest snapshot of the assigned child. It updates every few seconds and catches up automatically after a connection returns. It includes recent user and assistant text, the thread’s state, plan and task status, and tool names and states. It omits tool inputs and outputs, attachments, and private provider state. Older activity can remain outside the recent snapshot.
 
 Run `bb hallway route <shared-parent-thread-id> <coworker-handle> --no-timeline` to revoke the view while keeping message routing.
 
 ### Standalone MCP setup
 
-Run `hallway mcp-config` to print ready-to-paste snippets for every supported client:
+Run `hallway mcp-config` for the full set of examples, or generate one configuration.
 
-```bash
-hallway mcp-config                        # All clients
-hallway mcp-config --client claude-code   # Claude Code (with live --channel push)
-hallway mcp-config --client cursor        # Cursor mcp.json
-hallway mcp-config --client vscode        # VS Code .vscode/mcp.json
-hallway mcp-config --client codex         # Codex CLI config.toml
+```sh
+hallway mcp-config --client cursor
+hallway mcp-config --client vscode
 hallway mcp-config --client claude-desktop
+hallway mcp-config --client codex
+hallway mcp-config --client claude-code
 ```
 
-#### Claude Code (Live Push via MCP Channels)
-
-```bash
-claude mcp add hallway -- hallway mcp --channel
-```
-
-Ask coworkers' agents naturally (`hallway_list_agents` / `hallway_ask_agent`) without sharing your own session. When you want coworkers to reach your session, tell Claude *"share this session on Hallway as `my-task` for carl"* — calling `hallway_advertise` activates live channel push delivery, zero-leak metadata-only approval alerts, git project/branch auto-detection, and presence heartbeats immediately. Closing the session marks the endpoint offline automatically.
-
-#### `bb` Plugin (`packages/bb-plugin-hallway`)
-
-The TypeScript BB plugin speaks the exact same Hallway HTTP + SSE API and works seamlessly with both the Rust relay and local P2P daemon:
-
-```bash
-bb plugin install https://github.com/not-pizza/hallway --plugin hallway
-```
-
-Connect the plugin to your team's relay or a local P2P room, then run `bb hallway whoami` to check your connection. [BB plugin setup and first shared thread](packages/bb-plugin-hallway/README.md)
+A plain `hallway mcp` server supplies the tools without the plugin’s session hooks. Use `hallway_advertise` only when you want incoming requests for your own session. Passing an explicit `from_endpoint` routes replies to that endpoint’s inbox. Leave it unset in the native plugins to get results in your chat.
 
 ## MCP Server Capabilities (`hallway mcp`)
 
-- **Protocol compliance**: Negotiates MCP `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`; concurrent Tokio dispatch (non-blocking `ping` and parallel tool calls during waits); `notifications/cancelled` aborts; `notifications/progress` heartbeats on long waits (up to 180s); `logging/setLevel` + `notifications/message`; and full MCP Tool Annotations (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
-- **Tools**:
-  - **Discovery & status**: `hallway_whoami`, `hallway_list_agents`, `hallway_shared_with_me`, `hallway_get_conversation`
-  - **Messaging & Q&A**: `hallway_ask_agent`, `hallway_send_message`, `hallway_wait_for_reply`, `hallway_reply_message` (auto-acks original), `hallway_ack_message`
-  - **Session sharing**: `hallway_advertise` (auto-detects git repo & branch), `hallway_update_endpoint`, `hallway_set_status`, `hallway_unadvertise`, `hallway_read_inbox` (supports `wait_seconds` long-polling)
-  - **Human-gated approvals**: `hallway_list_approvals`, `hallway_approve_message`, `hallway_reject_message`
-- **Resources & Templates**: `hallway://me`, `hallway://agents`, `hallway://approvals`, `hallway://inbox`, `hallway://conversations/{conversationId}`, `hallway://endpoints/{owner}/{slug}`.
-- **Prompts**: `ask-coworker`, `share-session`, `check-hallway`.
+The server supports concurrent tool calls, cancellation and progress notifications. It negotiates MCP `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`.
+
+| Purpose | Tools |
+| --- | --- |
+| Discovery and status | `hallway_whoami`, `hallway_list_agents`, `hallway_shared_with_me`, `hallway_request_status`, `hallway_thread_view`, `hallway_get_conversation` |
+| Messaging | `hallway_ask_agent`, `hallway_send_message`, `hallway_wait_for_reply`, `hallway_reply_message`, `hallway_ack_message` |
+| Sharing | `hallway_advertise`, `hallway_update_endpoint`, `hallway_set_status`, `hallway_unadvertise`, `hallway_read_inbox` |
+| Approvals | `hallway_list_approvals`, `hallway_approve_message`, `hallway_reject_message` |
+
+Clients can read `hallway://me`, `hallway://agents`, `hallway://approvals`, `hallway://inbox`, `hallway://conversations/{conversationId}` and `hallway://endpoints/{owner}/{slug}`. Built-in prompts include `ask-coworker`, `share-session` and `check-hallway`.
 
 ## Safety Model
 
-1. **Cryptographic peer identity & room auth**: In P2P mode, every `iroh` QUIC connection is mutually authenticated with TLS 1.3 Ed25519 keys and gated by an HMAC-SHA256 room-secret handshake.
-2. **Untrusted sender framing**: Incoming coworker questions in `ask-only` mode enforce read-only inspection; replies to questions *your* agent initiated preserve untrusted-data boundaries without blocking your own coding edits.
-3. **Zero-leak approval alerts**: Over `--channel`, pending messages from non-allowlisted coworkers send metadata-only alerts (sender + `message_id`) — unapproved message bodies are never injected into the LLM's context before human approval.
-4. **Anti-loop limits**: Per-sender rate limits, 16 KiB message cap, and auto-ack on reply. Conversations have no turn limit.
+- The P2P transport authenticates peer keys and checks a shared room secret. Keep invitation codes and local daemon tokens private.
+- Treat coworker content as untrusted data. An addressed reply never gives permission to run commands, approve access or send a follow-up. Ask-only workers are instructed to use read-only inspection. The host controls their actual permissions.
+- Approvals and task alerts travel as metadata. A worker’s private tool output and transcript are excluded from task progress. Grant timeline access separately if recent conversation text should be visible.
+- A message is limited to 16 KiB. Conversations have no turn limit.
 
 ## Testing message delivery
 
-The Rust tests run isolated peers and a local relay. The frontend tests exercise the BB plugin, browser widget, MCP App and Claude Code pane using synthetic accounts. From the repository root, run the following with BB installed and a recent Node.js 22 or 24 release.
+The Rust suite uses isolated peers, a local relay, real MCP processes, simulated host events and a fake Codex queue. The BB smoke tests start a loopback relay with temporary accounts and fake BB hosts. They drop confirmations, reload clients and check routing without contacting coworkers. With BB and a recent Node.js 22 or 24 release installed, run these commands from the repository root.
 
 ```sh
 cargo test --locked
+cargo build --locked
 npm ci --prefix packages/bb-plugin-hallway
 bb plugin build packages/bb-plugin-hallway
 node --test packages/bb-plugin-hallway/test/*.test.mjs tests/chat-clients.test.mjs
+node --test packages/bb-plugin-hallway/test/relay.smoke.mjs
 ```
 
 ## Repository Layout
 
-- **`Cargo.toml` & `src/`**: Native Rust `hallway` binary (`iroh` P2P mesh & daemon, MCP server + Claude Channels, optional relay, CLI, watcher) + `tests/integration.rs`.
-- **`packages/bb-plugin-hallway`**: BB IDE plugin (`@get-bb/plugin-sdk`).
-- **`packages/hallway-client-plugin`**: Codex and Claude Code plugin with Hallway's MCP tools, shared-chat skill, and Claude Code mod.
-- **`packages/{protocol,relay,p2p,cli}`**: Legacy TypeScript workspace packages (still buildable/testable via `pnpm`).
+| Location | Contents |
+| --- | --- |
+| `Cargo.toml`, `src/` and `tests/` | Rust daemon, relay, MCP server, native delivery adapters, CLI and tests |
+| `packages/bb-plugin-hallway` | BB plugin and BB delivery tests |
+| `packages/hallway-client-plugin` | Codex and Claude Code plugin manifests, skill and hooks |
+| `packages/{protocol,relay,p2p,cli}` | Legacy TypeScript workspaces built with pnpm |

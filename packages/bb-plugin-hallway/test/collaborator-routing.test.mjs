@@ -39,6 +39,7 @@ test("verified senders keep their own queues across conversations and retries", 
   t.after(() => harness.dispose());
   t.mock.method(globalThis, "fetch", async (url) => {
     const { pathname, searchParams } = new URL(url);
+    if (pathname === "/v1/whoami") return Response.json({ handle: "sam" });
     if (pathname === "/v1/endpoints") return Response.json({ endpoint: { id: "sam/port", owner: "sam", allowlist: ["marcus"], mode: "collaborate" } });
     if (pathname.endsWith("/approve")) return Response.json({ message: {} });
     if (pathname.startsWith("/v1/inbox/")) return Response.json({

@@ -1,12 +1,10 @@
 # Hallway for BB
 
-Share a BB thread so a coworker can ask its agent a question. The Hallway sidebar shows shared threads, incoming questions, and replies. In the default `ask-only` mode, the agent answers in a separate fork and you can review the exchange alongside the original thread.
+Use a regular BB conversation to find a coworker’s shared agent, send work, or ask about progress. A private sender can get a reply without advertising their own thread. Hallway registers a background service, tools, a skill and `bb hallway` commands. It does not add a separate pane.
 
-## Install from GitHub
+## Install
 
-```sh
-bb plugin install https://github.com/not-pizza/hallway --plugin hallway
-```
+From the root of this repository, run `bb plugin install . --plugin hallway`. For a published version use `bb plugin install https://github.com/not-pizza/hallway --plugin hallway`. Check the running daemon or relay and both ends of a collaboration when upgrading. This version uses the Hallway 0.3 request status and recovery APIs.
 
 ## Connect to Hallway
 
@@ -23,20 +21,35 @@ The default relay address is `http://127.0.0.1:8844` on the BB server. If an exi
 
 Once the room is running, open the Hallway plugin settings. Copy the `url` and `token` from your local `~/.local/state/hallway/daemon.json` into **Hallway Relay URL** and **Bearer token**, then run `bb hallway whoami`. Each coworker uses their own daemon's settings. The daemon generates a fresh token when it restarts.
 
-## Try a question
+## Share and delegate
 
-1. Open **Hallway** in the BB sidebar and share a thread. Keep the displayed endpoint name, such as `alex/build`.
-2. Have a coworker on the same relay or in the same room run `bb hallway agents` and ask their BB agent, “Ask alex/build how to run the tests.”
-3. Open **Approvals** in Hallway to approve the question if prompted. The fork and its answer appear under the shared thread.
+To take questions in an isolated fork, run this from the BB thread you want to share. Replace `lee` with a coworker’s Hallway handle.
 
-To remove the thread from the directory, use its **Unshare** action in Hallway or run `bb hallway unshare <threadId>`.
+```sh
+bb hallway share --slug build --mode ask-only --allow lee
+bb hallway list
+```
 
-Turn on **Organize → Rows → Metadata** in the BB thread list to see a **Shared** badge and the Hallway endpoint name beneath each shared thread.
+Lee can ask “What build threads has Alex shared with me?” and “Ask Alex’s build agent how to run the tests.” A question outside the allowlist needs approval. Run `bb hallway approvals`, then `bb hallway approve <message-id>` or `bb hallway reject <message-id>`. Add `--allow-user` to an approval only to grant continuing access.
 
-On the recipient’s BB, **Shared with me** opens at the bottom of the regular thread sidebar when a coworker shares a BB thread with their Hallway handle or with everyone (`*`). Select the thread to open its Hallway message composer and, if enabled, the live timeline of your assigned child. The sidebar’s **Shared with me** button reopens the list. Each recipient needs the Hallway BB plugin connected to the same room or relay.
+For ongoing tasks, assign existing children or forks of a coordinator. Set up the routes before advertising the coordinator to keep the first task on the intended worker. Each child keeps its own queue. Only the coordinator appears in the directory.
 
-The **Messages** section shows the latest 100 messages and updates as replies arrive, even without timeline access. BB remembers the last conversation you sent to for each destination. Use **Open an earlier conversation** with its conversation ID to continue another chat. Drafts are kept locally in the current window.
+```sh
+bb hallway route <coordinator-id> lee <lee-child-id>
+bb hallway route <coordinator-id> alex <alex-child-id>
+bb hallway share <coordinator-id> --slug build --mode collaborate --allow lee
+```
 
-An unshared thread using `hallway_ask` or `hallway_send` receives follow-ups in the originating BB thread, including after a timeout or plugin restart. To check one question manually, use `hallway_wait_for_reply` with the returned `conversationId`, `afterSeq` and `sentMessageId`.
+The assignment selects a destination. Access is controlled by the coordinator’s allowlist and per-message approvals. Without an assignment, collaborative tasks go to the coordinator. An archived assigned child cannot silently fall back to the coordinator. If that worker is unavailable, repair the assignment with `bb hallway route`.
 
-To opt an assigned collaborator into live timeline access, add their handle explicitly to the parent thread’s collaborate allowlist. Run `bb hallway route <parent-id> <handle> --timeline-peer <peer-id>` using the full peer ID from their `hallway daemon status`. With a central relay, pass `--timeline-peer relay`. Use `--no-timeline` on the same route to turn off the view. See [the cross-client setup](../../README.md#live-bb-thread-timelines).
+In collaborate mode the worker sends an answer with `hallway_reply` on the incoming message. Only the assigned thread can reply. Regular progress is tracked separately. Private output from a collaborative turn is never sent as an automatic answer. Ask-only forks return their answer when the fork finishes. The `trustedUsers` setting is a separate choice for explicitly authorizing co-owners. Receiving a reply never authorizes follow-up work.
+
+## Check progress in chat
+
+Ask “Did Lee reply?” or “How is the build investigation going?” The agent can list recent requests in this BB thread with `hallway_request_status`, then check one with `sentMessageId`. It can distinguish a queued or acknowledged message from an active worker, a decision, a failure or a completed turn without a reply. A delayed result returns to the original BB thread even when the thread is busy. If an update says confirmation is pending, wait for recovery or check again without sending the task a second time.
+
+To share recent user and assistant text as well, explicitly allow the collaborator by name and run `bb hallway route <coordinator-id> lee --timeline-peer <peer-id>`. Use the full public peer ID from Lee’s `hallway daemon status` or `relay` for a central relay. Revoke with `--no-timeline`. [Timeline scope and limits](../../README.md#live-bb-thread-timelines)
+
+## Change or stop sharing
+
+Run `bb hallway share <thread-id> --allow lee,kim` to replace the allowlist, or `bb hallway unshare <thread-id>` to stop sharing. A pending edit pauses local delivery. Unsharing stops local dispatch immediately. If the relay is unreachable, remote visibility can persist until the same account and room reconnect and confirm removal. Verify with `bb hallway list` for local settings and `bb hallway agents` for the remote directory.

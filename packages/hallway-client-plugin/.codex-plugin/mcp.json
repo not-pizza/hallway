@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "hallway": {
+      "type": "stdio",
+      "command": "hallway",
+      "args": [
+        "mcp",
+        "--client",
+        "codex"
+      ]
+    }
+  }
+}

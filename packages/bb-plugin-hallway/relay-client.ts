@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { threadViewSchema, type ThreadSnapshot, type ThreadView } from "./thread-view.js";
 export type EndpointStatus = "working" | "idle" | "waiting-on-human" | "offline";
 export type EndpointPresence = "online" | "machine-offline";
 export type EndpointMode = "ask-only" | "collaborate";
 
 export interface RelayUserInfo {
+  roomId?: string;
+  peerId?: string;
   handle: string;
   login: string;
   displayName: string;
@@ -68,7 +71,7 @@ export interface RelaySendResult {
 }
 
 export interface RelayWakeupEvent {
-  type: "message.queued" | "message.pending-approval" | "message.approved" | "endpoint.updated";
+  type: "message.queued" | "message.pending-approval" | "message.approved" | "endpoint.updated" | "task.updated" | "message.receipt";
   seq?: number;
   endpointId?: string;
   conversationId?: string;
@@ -170,6 +173,15 @@ export class RelayHttpClient {
     return this.request("GET", "/v1/whoami", undefined, signal);
   }
 
+  async identity(signal?: AbortSignal) {
+    const user = await this.whoami(signal);
+    if (user.authMethod !== "p2p" || (user.peerId && user.roomId)) return user;
+    // Older daemons expose room identity separately from the current account.
+    const room = await this.request<{ roomId: string; peerId: string }>("GET", "/v1/p2p/status", undefined, signal);
+    if (!room.roomId || !room.peerId) throw new Error("Could not verify this Hallway room.");
+    return { ...user, roomId: room.roomId, peerId: room.peerId };
+  }
+
   async threadView(endpointId: string, after?: string, signal?: AbortSignal): Promise<ThreadView> {
     const { owner, slug } = parseEndpoint(endpointId);
     const query = after ? `?${new URLSearchParams({ after })}` : "";
@@ -268,16 +280,58 @@ export class RelayHttpClient {
     );
   }
 
+  private async submit(path: string, input: object, signal?: AbortSignal): Promise<RelaySendResult> {
+    const payload = { operationId: randomUUID(), ...input };
+    const attempt = (method: string) => {
+      const timeout = AbortSignal.timeout(15_000);
+      return this.request<RelaySendResult>(method, path, payload,
+        signal ? AbortSignal.any([signal, timeout]) : timeout);
+    };
+    try {
+      return await attempt("POST");
+    } catch (err) {
+      const code = (err as { status?: number }).status;
+      if (signal?.aborted || (code && code < 500)) throw err;
+      // Older servers do not accept PUT. Do not retry as an unkeyed POST.
+      return attempt("PUT");
+    }
+  }
+
+  reportStatus(id: string, stage: string, revision: number, signal?: AbortSignal): Promise<void> {
+    return this.request("PATCH", "/v1/messages/" + encodeURIComponent(id) + "/status", { stage, revision }, signal);
+  }
+
+  attention(after: number, signal?: AbortSignal): Promise<{
+    seq: number; request: string; conversationId: string; endpoint: string;
+    reply: string | null; revision: number | null;
+  }[]> {
+    return this.request("GET", "/v1/attention?after_seq=" + after, undefined, signal);
+  }
+
+  requestStatus(id: string, after: number, signal?: AbortSignal): Promise<{
+    messageId: string; conversationId: string; endpoint: string; delivery: string; updatedAt: number;
+    replies: RelayMessage[]; task: { stage: string; changedAt: number; revision: number } | null; more: boolean;
+  }> {
+    return this.request("GET", "/v1/messages/" + encodeURIComponent(id) + "/status?after_seq=" + after, undefined, signal);
+  }
+
+  findSubmission(id: string, signal?: AbortSignal): Promise<{
+    messageId: string; conversationId: string; seq: number; endpoint: string;
+  }> {
+    return this.request("GET", "/v1/operations/" + encodeURIComponent(id), undefined, signal);
+  }
+
   sendMessage(
     input: {
       toEndpoint: string;
+      operationId?: string;
       fromEndpoint?: string;
       conversationId?: string;
       body: string;
     },
     signal?: AbortSignal,
   ): Promise<RelaySendResult> {
-    return this.request("POST", "/v1/messages", input, signal);
+    return this.submit("/v1/messages", input, signal);
   }
 
   replyMessage(
@@ -285,11 +339,11 @@ export class RelayHttpClient {
     body: string,
     fromEndpoint?: string,
     signal?: AbortSignal,
+    operationId: string = randomUUID(),
   ): Promise<RelaySendResult> {
-    return this.request(
-      "POST",
+    return this.submit(
       `/v1/messages/${encodeURIComponent(messageId)}/reply`,
-      { body, ...(fromEndpoint ? { fromEndpoint } : {}) },
+      { body, operationId, ...(fromEndpoint ? { fromEndpoint } : {}) },
       signal,
     );
   }
@@ -377,13 +431,13 @@ export class RelayHttpClient {
     }
   }
 
-  getConversation(conversationId: string, signal?: AbortSignal): Promise<{
+  getConversation(conversationId: string, signal?: AbortSignal, afterSeq = 0): Promise<{
     conversation: RelayConversation;
     messages: RelayMessage[];
   }> {
     return this.request(
       "GET",
-      `/v1/conversations/${encodeURIComponent(conversationId)}`,
+      "/v1/conversations/" + encodeURIComponent(conversationId) + (afterSeq ? "?after_seq=" + afterSeq : ""),
       undefined,
       signal,
     );

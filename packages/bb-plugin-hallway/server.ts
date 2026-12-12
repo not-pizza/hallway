@@ -276,6 +276,40 @@ function parseAllowlistCsv(raw: string): string[] {
   );
 }
 
+const RELAY_DOWN_ALERT_MS = 120_000;
+
+/**
+ * Tells the user once when the relay has been unreachable for `alertAfterMs`,
+ * and once when it returns. A failed notification is retried on the next probe.
+ */
+export function createRelayWatch(opts: {
+  alertAfterMs: number;
+  notify: (title: string, body: string) => Promise<void>;
+  now?: () => number;
+}) {
+  const now = opts.now ?? Date.now;
+  let downSince: number | null = null;
+  let alerted = false;
+  return {
+    async up(): Promise<void> {
+      downSince = null;
+      if (!alerted) return;
+      await opts.notify("Hallway relay is back", "Coworker messages are being delivered again.");
+      alerted = false;
+    },
+    async down(): Promise<void> {
+      downSince ??= now();
+      const minutes = Math.floor((now() - downSince) / 60_000);
+      if (alerted || now() - downSince < opts.alertAfterMs) return;
+      await opts.notify(
+        "Hallway relay unreachable",
+        `No connection for ${minutes} min. Coworker messages are queueing unseen until it returns.`,
+      );
+      alerted = true;
+    },
+  };
+}
+
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
@@ -1511,10 +1545,37 @@ export default async function plugin(bb: BbPluginApi) {
       bridgeSignal = signal;
       let backoffMs = 1_000;
 
+      const relayWatch = createRelayWatch({
+        alertAfterMs: RELAY_DOWN_ALERT_MS,
+        async notify(title, body) {
+          bb.log.warn(`${title}: ${body}`);
+          notifyUi("relay-reachability");
+          const { channels } = await bb.sdk.plugins.callRpc({
+            pluginId: "push-notifications",
+            method: "notifications.send",
+            input: { title, body },
+            outputSchema: z.object({ channels: z.array(z.string()) }),
+          });
+          if (!channels.length) throw new Error("no notification channel received it");
+        },
+      });
+
       const heartbeatLoop = (async () => {
         while (!signal.aborted) {
           await sleepAbortable(30_000, signal);
           if (signal.aborted) break;
+          try {
+            let reachable = true;
+            try {
+              await relay.whoami(AbortSignal.any([signal, AbortSignal.timeout(10_000)]));
+            } catch {
+              reachable = false;
+            }
+            if (signal.aborted) break;
+            await (reachable ? relayWatch.up() : relayWatch.down());
+          } catch (error) {
+            bb.log.warn(`Could not send the Hallway relay notification: ${String(error)}`);
+          }
           const rows = listSharedRows();
           for (const row of rows) {
             if (signal.aborted) break;

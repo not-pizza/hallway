@@ -14,7 +14,7 @@ use crate::config::{detect_git_context, hostname_string};
 use crate::protocol::{
     format_inbound_message, format_inbound_reply, is_valid_endpoint_id, is_valid_slug,
     normalize_slug, AdvertiseEndpointInput, EndpointMode, EndpointStatus, Message,
-    SendMessageInput, UpdateEndpointInput, DEFAULT_ENDPOINT_TTL_MS, VERSION,
+    SendMessageInput, SendMessageResult, UpdateEndpointInput, DEFAULT_ENDPOINT_TTL_MS, VERSION,
 };
 
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -589,7 +589,21 @@ struct McpState {
     heartbeat_interval_ms: u64,
     progress_interval_ms: u64,
     out_tx: mpsc::UnboundedSender<Value>,
+    adhoc_wake: tokio::sync::Notify,
     inner: Mutex<McpMutable>,
+}
+
+/// Requests this session sent from `<handle>/_adhoc`. Nothing else reads that
+/// inbox, so answers that land after the tool call returned are pushed from here.
+#[derive(Default)]
+struct AdhocReplies {
+    /// Request message id -> its sequence number.
+    requests: HashMap<String, i64>,
+    /// Requests whose tool call is still waiting and will return the answer itself.
+    waiting: HashSet<String>,
+    /// Replies the agent has already been given.
+    shown: HashSet<String>,
+    cancel: Option<CancellationToken>,
 }
 
 struct McpMutable {
@@ -603,6 +617,7 @@ struct McpMutable {
     channel_cancel: Option<CancellationToken>,
     channel_endpoint: Option<String>,
     inflight: HashMap<String, CancellationToken>,
+    adhoc: AdhocReplies,
 }
 
 impl McpState {
@@ -620,6 +635,7 @@ impl McpState {
             heartbeat_interval_ms: opts.heartbeat_interval_ms,
             progress_interval_ms: opts.progress_interval_ms,
             out_tx,
+            adhoc_wake: tokio::sync::Notify::new(),
             inner: Mutex::new(McpMutable {
                 initialized: false,
                 min_log_severity: 1,
@@ -631,6 +647,7 @@ impl McpState {
                 channel_cancel: None,
                 channel_endpoint: None,
                 inflight: HashMap::new(),
+                adhoc: AdhocReplies::default(),
             }),
         })
     }
@@ -682,7 +699,7 @@ impl McpState {
             (ep, g.active_mode)
         };
         let push_info = if self.enable_channel {
-            "Live push (Claude Code Channels) is ENABLED on this MCP server: once an endpoint is configured or advertised via hallway_advertise, inbound coworker messages (and metadata-only approval alerts) arrive automatically as channel notifications."
+            "Live push (Claude Code Channels) is ENABLED on this MCP server: once an endpoint is configured or advertised via hallway_advertise, inbound coworker messages (and metadata-only approval alerts) arrive automatically as channel notifications. Replies to questions you ask without an advertised endpoint also arrive as channel notifications if they come after the tool call returned."
         } else {
             "Live push is not enabled on this MCP instance: to receive inbound questions on an advertised endpoint, call hallway_read_inbox (or launch with `hallway mcp --channel` in Claude Code)."
         };
@@ -895,6 +912,128 @@ impl McpState {
                 }
             }
         });
+    }
+
+    /// Start pushing late answers to a request sent without an advertised endpoint.
+    /// `waiting` marks a request whose tool call is about to wait for the answer.
+    fn watch_adhoc_replies(self: &Arc<Self>, sent: &SendMessageResult, waiting: bool) -> bool {
+        if !self.enable_channel || !sent.message.from_endpoint.ends_with("/_adhoc") {
+            return false;
+        }
+        let start = {
+            let mut g = self.inner.lock().unwrap();
+            g.adhoc
+                .requests
+                .insert(sent.message.id.clone(), sent.message.seq);
+            if waiting {
+                g.adhoc.waiting.insert(sent.message.id.clone());
+            }
+            if g.adhoc.cancel.is_none() {
+                let cancel = CancellationToken::new();
+                g.adhoc.cancel = Some(cancel.clone());
+                Some(cancel)
+            } else {
+                None
+            }
+        };
+        match start {
+            Some(cancel) => {
+                let state = self.clone();
+                let endpoint = sent.message.from_endpoint.clone();
+                tokio::spawn(async move { state.run_adhoc_bridge(endpoint, cancel).await });
+            }
+            None => self.adhoc_wake.notify_one(),
+        }
+        true
+    }
+
+    /// The tool call for `request_id` stopped waiting; `reply` is what it returned.
+    fn finish_adhoc_wait(&self, request_id: &str, reply: Option<&Message>) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.adhoc.waiting.remove(request_id);
+            if let Some(reply) = reply {
+                g.adhoc.shown.insert(reply.id.clone());
+            }
+        }
+        self.adhoc_wake.notify_one();
+    }
+
+    async fn run_adhoc_bridge(self: Arc<Self>, endpoint: String, cancel: CancellationToken) {
+        let mut events = self
+            .client
+            .subscribe_events(Some(endpoint.clone()), cancel.clone());
+        let mut tick =
+            tokio::time::interval(Duration::from_millis(self.heartbeat_interval_ms.max(1_000)));
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tick.tick() => {}
+                _ = self.adhoc_wake.notified() => {}
+                evt = events.recv() => match evt {
+                    None => break,
+                    Some(Some(e)) if e.event_type != "message.queued" && e.event_type != "message.approved" => continue,
+                    Some(_) => {}
+                },
+            }
+            self.push_adhoc_replies(&endpoint).await;
+        }
+    }
+
+    async fn push_adhoc_replies(&self, endpoint: &str) {
+        let oldest = self.inner.lock().unwrap().adhoc.requests.values().min().copied();
+        let Some(mut after) = oldest else { return };
+        loop {
+            let Ok(inbox) = self.client.get_inbox(endpoint, after, false, None, 50).await else {
+                return;
+            };
+            for msg in &inbox.messages {
+                let push = {
+                    let mut g = self.inner.lock().unwrap();
+                    // Other sessions share this inbox; leave their answers unread.
+                    let Some(request) = msg
+                        .reply_to
+                        .as_ref()
+                        .filter(|id| g.adhoc.requests.contains_key(*id))
+                    else {
+                        continue;
+                    };
+                    if g.adhoc.waiting.contains(request) {
+                        continue;
+                    }
+                    g.adhoc.shown.insert(msg.id.clone())
+                };
+                if push {
+                    let content = format!(
+                        "A reply to the Hallway message you sent arrived after the tool call returned. Show it to your user.\n\n{}",
+                        format_inbound_reply(msg, None)
+                    );
+                    self.send_json(json!({
+                        "method": "notifications/claude/channel",
+                        "params": {
+                            "content": content,
+                            "meta": {
+                                "source": "hallway",
+                                "kind": "reply",
+                                "message_id": msg.id,
+                                "conversation_id": msg.conversation_id,
+                                "reply_to": msg.reply_to,
+                                "from_user": msg.from_user,
+                                "from_endpoint": msg.from_endpoint,
+                                "to_endpoint": msg.to_endpoint
+                            }
+                        }
+                    }));
+                }
+                if self.client.ack_message(&msg.id).await.is_err() {
+                    return;
+                }
+            }
+            if inbox.messages.len() < 50 || inbox.cursor <= after {
+                return;
+            }
+            after = inbox.cursor;
+        }
     }
 
     async fn sync_initial_endpoint(self: &Arc<Self>) {
@@ -1208,7 +1347,10 @@ impl McpState {
                     })
                     .await
                 {
-                    Ok(res) => tool_ok(serde_json::to_value(res).unwrap()),
+                    Ok(res) => {
+                        self.watch_adhoc_replies(&res, false);
+                        tool_ok(serde_json::to_value(res).unwrap())
+                    }
                     Err(e) => map_err(e),
                 }
             }
@@ -1263,6 +1405,7 @@ impl McpState {
                 };
 
                 if sent.target_presence == crate::protocol::EndpointPresence::MachineOffline {
+                    self.watch_adhoc_replies(&sent, false);
                     return tool_ok(json!({
                         "status": "target_offline",
                         "note": "Target machine is currently offline; message is queued and will be delivered when it comes back online.",
@@ -1274,6 +1417,7 @@ impl McpState {
                 }
 
                 if sent.requires_approval {
+                    self.watch_adhoc_replies(&sent, false);
                     return tool_ok(json!({
                         "status": "pending_approval",
                         "note": "Recipient owner must approve this message before delivery. Once approved, call hallway_wait_for_reply with conversation_id, after_seq and sentMessageId as reply_to.",
@@ -1283,7 +1427,8 @@ impl McpState {
                     }));
                 }
 
-                let waited = match self
+                let watching = self.watch_adhoc_replies(&sent, true);
+                let waited = self
                     .wait_for_reply_chunked(
                         &sent.conversation.id,
                         sent.message.seq,
@@ -1293,8 +1438,12 @@ impl McpState {
                         to_ep,
                         cancel,
                     )
-                    .await
-                {
+                    .await;
+                if watching {
+                    let reply = waited.as_ref().ok().and_then(|w| w.reply.as_ref());
+                    self.finish_adhoc_wait(&sent.message.id, reply);
+                }
+                let waited = match waited {
                     Ok(w) => w,
                     Err(e) => return map_err(e),
                 };
@@ -1311,7 +1460,11 @@ impl McpState {
                 } else {
                     tool_ok(json!({
                         "status": "timed_out",
-                        "note": format!("No reply received within {timeout_sec}s. Call hallway_wait_for_reply later with conversation_id, after_seq and sentMessageId as reply_to."),
+                        "note": if watching {
+                            format!("No reply received within {timeout_sec}s. The reply will arrive as a channel notification; do not resend.")
+                        } else {
+                            format!("No reply received within {timeout_sec}s. Call hallway_wait_for_reply later with conversation_id, after_seq and sentMessageId as reply_to.")
+                        },
                         "conversationId": sent.conversation.id,
                         "sentMessageId": sent.message.id,
                         "afterSeq": sent.message.seq,
@@ -1345,6 +1498,9 @@ impl McpState {
                     .await
                 {
                     Ok(w) => {
+                        if let Some(ref reply) = w.reply {
+                            self.inner.lock().unwrap().adhoc.shown.insert(reply.id.clone());
+                        }
                         let mut res = json!({
                             "status": if w.reply.is_some() { "replied" } else { "timed_out" },
                             "conversation": w.conversation,
@@ -2356,6 +2512,9 @@ where
         }
     }
     tasks.abort_all();
+    if let Some(tok) = state.inner.lock().unwrap().adhoc.cancel.take() {
+        tok.cancel();
+    }
 
     let ep_to_offline = state.inner.lock().unwrap().active_endpoint_id.clone();
     state.stop_channel_bridge();

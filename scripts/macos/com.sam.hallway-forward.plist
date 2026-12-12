@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Persistent reverse tunnel: vanilla:127.0.0.1:58021 -> this Mac's Hallway
+  daemon. Runs ~/bin/hallway-forward-tunnel.sh (recovery and backoff are
+  documented there).
+
+  Install:  cp scripts/macos/hallway-forward-tunnel.sh ~/bin/
+            cp scripts/macos/com.sam.hallway-forward.plist ~/Library/LaunchAgents/
+            launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.sam.hallway-forward.plist
+  Logs:     tail -f ~/Library/Logs/hallway-forward.err.log
+  Stop:     launchctl bootout gui/$(id -u)/com.sam.hallway-forward
+-->
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.sam.hallway-forward</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/samhall/bin/hallway-forward-tunnel.sh</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardOutPath</key><string>/Users/samhall/Library/Logs/hallway-forward.out.log</string>
+  <key>StandardErrorPath</key><string>/Users/samhall/Library/Logs/hallway-forward.err.log</string>
+</dict></plist>

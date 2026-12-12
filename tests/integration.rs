@@ -1209,3 +1209,159 @@ async fn exercise_overlapping_replies(
     );
     assert_eq!(wait.unwrap().reply.unwrap().id, responses.message.id);
 }
+
+fn channel_reply_with(body: &'static str) -> impl Fn(&Value) -> bool {
+    move |v| {
+        v["method"] == "notifications/claude/channel"
+            && v["params"]["meta"]["kind"] == "reply"
+            && v["params"]["content"].as_str().is_some_and(|c| c.contains(body))
+    }
+}
+
+// A session that advertises nothing sends from `<handle>/_adhoc`. Answers that
+// land after its tool call returned must reach it without another send.
+#[tokio::test]
+async fn adhoc_mcp_sender_is_pushed_late_and_follow_up_replies() {
+    let sam_id = PeerIdentity::generate("sam", Some("Sam"));
+    let marcus_id = PeerIdentity::generate("marcus", Some("Marcus"));
+    let (room, _, _) = create_room_invite("adhoc-push-room", vec![sam_id.peer_id.clone()]);
+    let node = |identity: PeerIdentity, bootstrap_addrs, token: &str| {
+        start_p2p_node(P2pNodeOptions {
+            identity,
+            room_name: room.name.clone(),
+            room_secret: room.secret.clone(),
+            bootstrap_peers: vec![],
+            bootstrap_addrs,
+            db_path: None,
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            local_token: Some(token.to_string()),
+            use_n0_network: false,
+            relay_policy: RelayPolicy::DirectOnly,
+            enable_lan_discovery: false,
+            log_stderr: false,
+        })
+    };
+    let sam_node = node(sam_id, vec![], "tok_sam").await.unwrap();
+    let marcus_node = node(marcus_id, vec![sam_node.iroh_addr.clone()], "tok_marcus")
+        .await
+        .unwrap();
+    let sam = HallwayClient::new(&sam_node.url, sam_node.token.clone(), None);
+    let marcus = HallwayClient::new(&marcus_node.url, marcus_node.token.clone(), None);
+
+    sam.advertise_endpoint(&AdvertiseEndpointInput {
+        slug: "wafer".to_string(),
+        title: "Wafer".to_string(),
+        description: String::new(),
+        agent_kind: "bb".to_string(),
+        machine: "sam-mac".to_string(),
+        project: String::new(),
+        branch: String::new(),
+        status: EndpointStatus::Idle,
+        status_note: String::new(),
+        allowlist: vec!["marcus".to_string()],
+        mode: EndpointMode::Collaborate,
+        ttl_ms: DEFAULT_ENDPOINT_TTL_MS,
+    })
+    .await
+    .unwrap();
+    wait_until(5000, "marcus seeing sam/wafer", || async {
+        marcus
+            .list_endpoints(None, None, true)
+            .await
+            .map(|e| e.iter().any(|x| x.id == "sam/wafer"))
+            .unwrap_or(false)
+    })
+    .await;
+
+    // Marcus advertises nothing.
+    let mut opts = McpServerOptions::new(marcus.clone());
+    opts.enable_channel = true;
+    let mut mcp = McpHarness::spawn(opts);
+    mcp.call(json!(1), "initialize", json!({ "protocolVersion": "2025-06-18" }))
+        .await;
+    mcp.wait_id(1).await;
+    mcp.notify("notifications/initialized", json!({})).await;
+
+    let ask = |id: i64, question: &str, timeout: u64| {
+        (
+            json!(id),
+            "tools/call",
+            json!({
+                "name": "hallway_ask_agent",
+                "arguments": {
+                    "to_endpoint": "sam/wafer", "question": question, "timeout_seconds": timeout
+                }
+            }),
+        )
+    };
+    let question_from_sams_inbox = |body: &'static str| {
+        let sam = sam.clone();
+        async move {
+            let find = || async {
+                sam.get_inbox("sam/wafer", 0, true, None, 50)
+                    .await
+                    .ok()
+                    .and_then(|i| i.messages.into_iter().find(|m| m.body == body))
+            };
+            wait_until(3000, "question reaching sam/wafer", || async { find().await.is_some() })
+                .await;
+            find().await.unwrap()
+        }
+    };
+
+    // The answer takes longer than the ask waits.
+    let (id, method, params) = ask(2, "How long does the build take?", 1);
+    mcp.call(id, method, params).await;
+    let timed_out = McpHarness::tool_json(&mcp.wait_id(2).await);
+    assert_eq!(timed_out["status"], "timed_out");
+    let question = question_from_sams_inbox("How long does the build take?").await;
+    assert_eq!(question.from_endpoint, "marcus/_adhoc");
+
+    sam.reply_message(&question.id, "Twelve minutes.", None).await.unwrap();
+    mcp.wait_for(3000, channel_reply_with("Twelve minutes.")).await;
+    // A second answer to the same question is pushed as well.
+    sam.reply_message(&question.id, "Correction: nine minutes.", None).await.unwrap();
+    mcp.wait_for(3000, channel_reply_with("Correction: nine minutes.")).await;
+
+    // An answer returned by the tool call itself is not pushed a second time.
+    let (id, method, params) = ask(3, "Is it green?", 10);
+    mcp.call(id, method, params).await;
+    let second = question_from_sams_inbox("Is it green?").await;
+    sam.reply_message(&second.id, "Yes, green.", None).await.unwrap();
+    let replied = McpHarness::tool_json(&mcp.wait_id(3).await);
+    assert_eq!(replied["status"], "replied");
+
+    // Another session on the same machine shares marcus/_adhoc; its answer stays unread.
+    let other = marcus
+        .send_message(&SendMessageInput {
+            to_endpoint: "sam/wafer".to_string(),
+            from_endpoint: None,
+            conversation_id: None,
+            reply_to: None,
+            body: "From another session".to_string(),
+        })
+        .await
+        .unwrap();
+    sam.reply_message(&other.message.id, "For the other session.", None).await.unwrap();
+
+    wait_until(3000, "pushed and returned answers acknowledged", || async {
+        marcus
+            .get_inbox("marcus/_adhoc", 0, false, None, 50)
+            .await
+            .map(|i| i.messages.len() == 1 && i.messages[0].body == "For the other session.")
+            .unwrap_or(false)
+    })
+    .await;
+    let pushed: Vec<&str> = mcp
+        .lines
+        .iter()
+        .filter(|v| v["method"] == "notifications/claude/channel")
+        .filter_map(|v| v["params"]["meta"]["message_id"].as_str())
+        .collect();
+    assert_eq!(pushed.len(), 2, "exactly the two late answers are pushed: {pushed:?}");
+
+    mcp.close().await;
+    sam_node.close().await;
+    marcus_node.close().await;
+}
